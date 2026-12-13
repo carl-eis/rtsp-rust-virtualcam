@@ -8,7 +8,9 @@ Zoom, OBS, browsers and the Windows Camera app can pick like any webcam.
 two without a kernel driver on Windows 11 (it uses the Media Foundation virtual camera API), and
 the cameras exist only while the app is running.
 
-![RTSP Cam showing a live camera preview and its status](screenshots/main-window.png)
+![RTSP Cam showing a live camera with its virtual camera, source and latency](screenshots/main-window.png)
+
+![The grid view with nine live cameras](screenshots/grid-view.png)
 
 ## Quickstart
 
@@ -24,11 +26,11 @@ the cameras exist only while the app is running.
 macOS has no package yet; [build from source](#building-from-source) (streams preview, but
 don't become cameras yet).
 
-**2. Add a camera.** Start RTSP Cam and click **Add stream**. Enter the camera's IP address,
+**2. Add a camera.** Start RTSP Cam and click **Add**. Enter the camera's IP address,
 user name and password (the **Camera brand** box fills in the port and path for common brands),
-click **Test connection**, then **OK**. The live preview appears in the window.
+click **Test connection**, then **OK**. The live picture appears in the window.
 
-Or click **Find cameras** to list the ONVIF cameras on your network, pick one, enter its login,
+Or click **Find** to list the ONVIF cameras on your network, pick one, enter its login,
 click **Get streams** and choose the main or sub stream.
 
 ![The Find cameras dialog listing two cameras](screenshots/find-cameras.png)
@@ -60,7 +62,10 @@ of checks that still need a person.
 
 - **Camera brand presets:** the port and path for Hikvision, Dahua, Amcrest, Reolink, Tapo,
   UniFi Protect, Axis and Foscam.
-- **ONVIF discovery:** **Find cameras** scans the network and reads each camera's streams.
+- **Single and grid views:** look at one camera with its details, or at a grid of 4, 9, 12 or
+  16 live cameras a page; click a camera in the grid to open it. On-demand cameras on the
+  open page connect while the grid is showing.
+- **ONVIF discovery:** **Find** scans the network and reads each camera's streams.
 - **Picture options** (**Picture...** in the stream dialog): rotate, flip, crop, show the name or
   the time, and choose what apps see when the stream drops (a "no signal" picture or the last
   frame).
@@ -71,7 +76,7 @@ of checks that still need a person.
   stream's choice. The stream details say when the
   camera sends fewer frames than the output rate (apps then see some pictures twice).
 - **On demand:** a stream can connect only while an app uses its camera.
-- **Import / export** (**File > Export / Import streams**) to move streams between PCs
+- **Import / export** (**Export / Import streams** in the **...** menu) to move streams between PCs
   (passwords are not included).
 - **Tray:** `--minimized` starts in the tray, `--headless` runs without a window (Ctrl+C quits).
 - **Discord tab:** a Discord bot that sends any audio input (a microphone, VB-Cable, a line
@@ -301,8 +306,8 @@ tab keeps its own settings, and the bot token, in `discord.json` next to it):
 
 - Every field is optional and has a default. Unknown fields are kept when the file is saved.
   `start_with_windows` is the start-at-login setting on every OS. `theme` is `"system"`
-  (default: follow the OS's light or dark mode), `"light"` or `"dark"`; the **Dark mode** /
-  **Light mode** button and **Settings** change it. `hardware_decoding` (default `true`)
+  (default: follow the OS's light or dark mode), `"light"` or `"dark"`; the sun/moon button
+  and **Settings** change it. `hardware_decoding` (default `true`)
   decodes on the graphics card when there is one that can; a computer without one ignores it.
 - Passwords are encrypted. Windows: DPAPI (current user only), stored as `dpapi:...`. Linux and
   macOS: with a key kept in Secret Service or the Keychain (`keyring:...`), or, if neither is
@@ -321,7 +326,7 @@ tab keeps its own settings, and the bot token, in `discord.json` next to it):
 ## Logs
 
 Logs are written to the logs folder in the table above (rotated daily, 7 files kept);
-**Help > Open logs folder** opens it. Set `RTSPCAM_LOG` to override the level, for example
+**Open logs folder** in the **...** menu opens it. Set `RTSPCAM_LOG` to override the level, for example
 `RTSPCAM_LOG=debug`. On Windows the camera DLL logs to `%ProgramData%\RtspCam\logs\vcam.log`.
 
 ## Developer CLI

@@ -23,6 +23,7 @@ DefaultGroupName=RTSP Cam
 DisableProgramGroupPage=yes
 UninstallDisplayName=RTSP Cam
 UninstallDisplayIcon={app}\rtspcam.exe
+SetupIconFile=..\crates\rtspcam-app\assets\icon.ico
 OutputDir=out
 OutputBaseFilename=RtspCam-{#AppVersion}-setup
 Compression=lzma2

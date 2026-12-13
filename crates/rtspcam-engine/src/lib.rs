@@ -24,5 +24,6 @@ pub mod status;
 
 pub use manager::{CameraManager, ManagerOptions, Preview, SOURCE_SIZES_FILE};
 pub use status::{
-    Activity, CameraStatus, LatencyReport, VcamState, frame_rate_note, output_summary,
+    Activity, CameraStatus, LatencyFigures, LatencyReport, VcamState, frame_rate_note,
+    output_summary,
 };

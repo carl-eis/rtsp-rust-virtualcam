@@ -153,6 +153,26 @@ pub struct LatencyReport {
     drift: VecDeque<(Instant, Duration)>,
     built: Option<Instant>,
     lines: Vec<String>,
+    figures: Option<LatencyFigures>,
+}
+
+/// The figures of a [`LatencyReport`], for showing them one by one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatencyFigures {
+    /// Average time from a frame's last packet arriving to its picture being decoded.
+    pub latency: Duration,
+    /// Average time the decoder took per picture.
+    pub decode_time: Duration,
+    /// Average lag behind live.
+    pub drift: Duration,
+    /// "rising", "falling" or "steady"; "measuring" until there is enough history.
+    pub trend: &'static str,
+    /// Past this much lag the stream catches up.
+    pub cap: Duration,
+    /// Pictures skipped to catch up.
+    pub frames_skipped: u64,
+    /// Times catching up skipped to the next key frame.
+    pub resyncs: u64,
 }
 
 impl LatencyReport {
@@ -193,7 +213,29 @@ impl LatencyReport {
             self.drift.pop_front();
         }
         self.lines = self.build(stats, now);
+        self.figures = Some(LatencyFigures {
+            latency: stats.latency,
+            decode_time: stats.decode_time,
+            drift: stats.drift,
+            trend: self.trend(self.span(now)),
+            cap: DEFAULT_LATENCY_CAP,
+            frames_skipped: stats.frames_skipped,
+            resyncs: stats.resyncs,
+        });
         &self.lines
+    }
+
+    /// The figures behind the lines of the last [`update`](Self::update) (`None` when the
+    /// stream wasn't streaming). They change as often as the lines do.
+    pub fn figures(&self) -> Option<&LatencyFigures> {
+        self.figures.as_ref()
+    }
+
+    /// How far back the drift samples go.
+    fn span(&self, now: Instant) -> Duration {
+        self.drift
+            .front()
+            .map_or(Duration::ZERO, |(t, _)| now.saturating_duration_since(*t))
     }
 
     fn build(&self, stats: &StreamStats, now: Instant) -> Vec<String> {
@@ -204,10 +246,7 @@ impl LatencyReport {
             .fold((Duration::MAX, Duration::ZERO), |(lo, hi), &(_, d)| {
                 (lo.min(d), hi.max(d))
             });
-        let span = self
-            .drift
-            .front()
-            .map_or(Duration::ZERO, |(t, _)| now.saturating_duration_since(*t));
+        let span = self.span(now);
         vec![
             "Latency".to_owned(),
             format!(
@@ -372,5 +411,24 @@ mod tests {
         let lines = report.update(b, Some(&stats(10)), start + Duration::from_secs(30));
         assert!(lines[2].contains("measuring (10-10 ms"), "{lines:?}");
         assert!(report.update(b, None, start).is_empty());
+        assert_eq!(report.figures(), None);
+    }
+
+    #[test]
+    fn latency_figures_match_the_lines() {
+        let mut report = LatencyReport::default();
+        run(&mut report, Uuid::new_v4(), Instant::now(), &[40; 10]);
+        assert_eq!(
+            report.figures(),
+            Some(&LatencyFigures {
+                latency: Duration::from_millis(12),
+                decode_time: Duration::from_micros(3100),
+                drift: Duration::from_millis(40),
+                trend: "steady",
+                cap: DEFAULT_LATENCY_CAP,
+                frames_skipped: 2,
+                resyncs: 0,
+            })
+        );
     }
 }

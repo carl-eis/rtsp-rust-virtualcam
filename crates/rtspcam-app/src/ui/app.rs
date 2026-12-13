@@ -1,6 +1,8 @@
-//! The main window: stream list, preview, status bar, menu, and the tray icon.
+//! The main window: the camera rail, one camera or a grid of them, the status bar, and the
+//! tray icon.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -10,21 +12,23 @@ use rtspcam_core::config::{ConfigStore, StreamConfig};
 use rtspcam_core::constants::APP_DISPLAY_NAME;
 use rtspcam_core::{Config, Theme, paths};
 use rtspcam_engine::{
-    Activity, CameraManager, CameraStatus, LatencyReport, VcamState, frame_rate_note,
-    output_summary,
+    Activity, CameraManager, CameraStatus, LatencyFigures, LatencyReport, VcamState,
+    frame_rate_note, output_summary,
 };
 use rtspcam_pipeline::StreamState;
 use rtspcam_platform::{Autostart, InstanceLock};
 use slint::winit_030::WinitWindowAccessor as _;
 use slint::{
-    CloseRequestResponse, ComponentHandle as _, Model as _, ModelRc, StandardListViewItem, Timer,
-    TimerMode, VecModel,
+    CloseRequestResponse, ComponentHandle as _, Image, Model as _, ModelRc, Timer, TimerMode,
+    VecModel,
 };
 use uuid::Uuid;
 
 use super::core::Core;
-use super::generated::{AppTray, MainWindow, Theme as UiTheme};
-use super::preview::PreviewFeed;
+use super::generated::{
+    AppTray, CamState, CameraItem, MainWindow, Stat, Theme as UiTheme, TileItem,
+};
+use super::preview::{Picture, PreviewFeed};
 use super::{discover_dialog, files, message, picture_dialog, settings_dialog, stream_dialog};
 
 /// How the window starts.
@@ -43,28 +47,44 @@ pub(crate) struct RunOptions {
     pub(crate) discord: Option<crate::discord::Discord>,
 }
 
-/// Where the open tab is remembered (in `config.json`'s settings, as an extra field).
+/// Where the window's layout is remembered (in `config.json`'s settings, as extra fields).
 const TAB_KEY: &str = "window_tab";
+const VIEW_KEY: &str = "window_view";
+const PER_PAGE_KEY: &str = "grid_per_page";
+
+/// How many cameras a page of the grid can show.
+const PAGE_SIZES: [i32; 4] = [4, 9, 12, 16];
+const DEFAULT_PAGE_SIZE: i32 = 9;
+
+/// What the window remembers between runs: the tab (0: Cameras, 1: Discord), the view
+/// (0: one camera, 1: the grid) and the grid's page size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    tab: i32,
+    view: i32,
+    per_page: i32,
+}
 
 /// Where the answer to a message or question goes.
 pub(crate) type Reply = Box<dyn FnOnce(bool)>;
-
-/// Two presses on the same row within this time edit the stream.
-const DOUBLE_PRESS: Duration = Duration::from_millis(500);
 
 pub(crate) struct App {
     ui: slint::Weak<MainWindow>,
     pub(crate) core: Core,
     pub(crate) autostart: Box<dyn Autostart>,
     cameras_supported: bool,
-    /// The list's rows, and the stream id of each.
-    rows: Rc<VecModel<ModelRc<StandardListViewItem>>>,
+    /// The rail's rows, and the stream id of each.
+    cameras: Rc<VecModel<CameraItem>>,
     row_ids: RefCell<Vec<Uuid>>,
+    /// The grid's open page: its tiles, the picture and the stream id of each.
+    tiles: Rc<VecModel<TileItem>>,
+    tile_images: Rc<VecModel<Image>>,
+    tile_ids: RefCell<Vec<Uuid>>,
     preview: PreviewFeed,
-    previewing: Cell<Option<Uuid>>,
+    /// The streams whose picture is showing.
+    pictures: RefCell<HashSet<Uuid>>,
     tray: RefCell<Option<AppTray>>,
     told_about_discord: Cell<bool>,
-    last_press: Cell<Option<(i32, Instant)>>,
     timers: RefCell<Vec<Timer>>,
     /// The selected stream's latency lines (rebuilt every couple of seconds).
     latency: RefCell<LatencyReport>,
@@ -108,24 +128,33 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     } = options;
 
     let ui = MainWindow::new()?;
-    let rows = Rc::new(VecModel::default());
-    ui.set_rows(ModelRc::from(rows.clone()));
-    let tab = saved_tab(&config);
-    ui.set_tab(tab);
+    let cameras = Rc::new(VecModel::default());
+    ui.set_cameras(ModelRc::from(cameras.clone()));
+    let tiles = Rc::new(VecModel::default());
+    ui.set_tiles(ModelRc::from(tiles.clone()));
+    let tile_images = Rc::new(VecModel::default());
+    ui.set_tile_images(ModelRc::from(tile_images.clone()));
+    let layout = saved_layout(&config);
+    ui.set_tab(layout.tab);
+    ui.set_view(layout.view);
+    ui.set_per_page(layout.per_page);
+    ui.set_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
 
     let app = Rc::new(App {
         ui: ui.as_weak(),
         core: Core::new(store, config, manager),
         autostart,
         cameras_supported,
-        rows,
+        cameras,
         row_ids: RefCell::default(),
-        preview: PreviewFeed::start(ui.as_weak()),
-        previewing: Cell::new(None),
+        tiles,
+        tile_images,
+        tile_ids: RefCell::default(),
+        preview: PreviewFeed::start(|pictures| with_app(|app| app.show_pictures(pictures))),
+        pictures: RefCell::default(),
         tray: RefCell::new(None),
         told_about_discord: Cell::new(false),
         latency: RefCell::default(),
-        last_press: Cell::new(None),
         timers: RefCell::default(),
         message_reply: RefCell::default(),
         stream_dialog: RefCell::default(),
@@ -191,9 +220,14 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     let _ = ui.hide();
     app.timers.borrow_mut().clear();
     app.tray.borrow_mut().take();
-    app.preview.set(None);
-    if ui.get_tab() != tab {
-        app.remember_tab(ui.get_tab());
+    app.preview.show(&[], |_| None);
+    let now = Layout {
+        tab: ui.get_tab(),
+        view: ui.get_view(),
+        per_page: ui.get_per_page(),
+    };
+    if now != layout {
+        app.remember_layout(now);
     }
     #[cfg(feature = "discord")]
     if let Some(discord) = &app.discord {
@@ -204,16 +238,23 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The tab that was open when the app last quit.
-fn saved_tab(config: &Config) -> i32 {
-    config
-        .settings
-        .extra
-        .get(TAB_KEY)
-        .and_then(serde_json::Value::as_i64)
-        .and_then(|t| i32::try_from(t).ok())
-        .filter(|t| (0..=1).contains(t))
-        .unwrap_or(0)
+/// The layout the window had when the app last quit.
+fn saved_layout(config: &Config) -> Layout {
+    let saved = |key: &str| {
+        config
+            .settings
+            .extra
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    };
+    Layout {
+        tab: saved(TAB_KEY).filter(|t| (0..=1).contains(t)).unwrap_or(0),
+        view: saved(VIEW_KEY).filter(|v| (0..=1).contains(v)).unwrap_or(0),
+        per_page: saved(PER_PAGE_KEY)
+            .filter(|n| PAGE_SIZES.contains(n))
+            .unwrap_or(DEFAULT_PAGE_SIZE),
+    }
 }
 
 /// Brings the window back from the tray or the taskbar, in front.
@@ -262,18 +303,8 @@ impl App {
         on!(on_open_logs, open_logs);
         on!(on_about, about);
 
-        let me = Rc::downgrade(self);
-        ui.on_row_selected(move |_| {
-            if let Some(app) = me.upgrade() {
-                app.on_selection();
-            }
-        });
-        let me = Rc::downgrade(self);
-        ui.on_row_pressed(move |row| {
-            if let Some(app) = me.upgrade() {
-                app.row_pressed(row);
-            }
-        });
+        on!(on_camera_selected, on_selection);
+        on!(on_layout_changed, layout_changed);
 
         // Close (X) quits, like the tray's Quit.
         let me = Rc::downgrade(self);
@@ -366,15 +397,21 @@ impl App {
         }
     }
 
-    /// Saves which tab is open, for the next start.
-    fn remember_tab(self: &Rc<Self>, tab: i32) {
+    /// Saves the window's layout, for the next start.
+    fn remember_layout(self: &Rc<Self>, layout: Layout) {
         let mut config = self.core.config.borrow().clone();
-        config
-            .settings
-            .extra
-            .insert(TAB_KEY.into(), serde_json::Value::from(tab));
+        for (key, value) in [
+            (TAB_KEY, layout.tab),
+            (VIEW_KEY, layout.view),
+            (PER_PAGE_KEY, layout.per_page),
+        ] {
+            config
+                .settings
+                .extra
+                .insert(key.into(), serde_json::Value::from(value));
+        }
         if let Err(e) = self.core.save(config) {
-            tracing::warn!(error = %e, "could not remember the open tab");
+            tracing::warn!(error = %e, "could not remember the window's layout");
         }
     }
 
@@ -391,10 +428,10 @@ impl App {
         self.tick_status();
     }
 
-    // ----- the list -----
+    // ----- the rail -----
 
     fn selected_id(&self) -> Option<Uuid> {
-        let row = usize::try_from(self.ui()?.get_current_row()).ok()?;
+        let row = usize::try_from(self.ui()?.get_selected()).ok()?;
         self.row_ids.borrow().get(row).copied()
     }
 
@@ -406,11 +443,11 @@ impl App {
     fn select(&self, id: Uuid) {
         let Some(ui) = self.ui() else { return };
         if let Some(row) = self.row_ids.borrow().iter().position(|r| *r == id) {
-            ui.set_current_row(row as i32);
+            ui.set_selected(row as i32);
         }
     }
 
-    /// Rebuilds the rows from the config, keeping the selection.
+    /// Rebuilds the rail from the config, keeping the selection.
     pub(crate) fn refresh_list(self: &Rc<Self>) {
         let Some(ui) = self.ui() else { return };
         let keep = self.selected_id();
@@ -421,60 +458,59 @@ impl App {
                 Theme::Light => UiTheme::Light,
                 Theme::Dark => UiTheme::Dark,
             });
-            let rows: Vec<ModelRc<StandardListViewItem>> = config
+            let statuses = self.core.statuses();
+            let rows: Vec<CameraItem> = config
                 .streams
                 .iter()
-                .map(|s| {
-                    ModelRc::new(VecModel::from(vec![
-                        StandardListViewItem::from(s.name.as_str()),
-                        StandardListViewItem::default(),
-                        StandardListViewItem::default(),
-                        StandardListViewItem::default(),
-                    ]))
-                })
+                .map(|s| camera_item(s, statuses.iter().find(|st| st.id == s.id)))
                 .collect();
-            self.rows.set_vec(rows);
+            self.cameras.set_vec(rows);
             *self.row_ids.borrow_mut() = config.streams.iter().map(|s| s.id).collect();
         }
-        self.update_rows();
         let ids = self.row_ids.borrow();
         let row = keep
             .and_then(|id| ids.iter().position(|r| *r == id))
             // Nothing was selected: show the first stream.
             .or_else(|| (!ids.is_empty()).then_some(0));
         drop(ids);
-        ui.set_current_row(row.map_or(-1, |r| r as i32));
+        ui.set_selected(row.map_or(-1, |r| r as i32));
+        self.update_rows();
         self.on_selection();
     }
 
-    /// Updates the text of every row, and the status bar, from the current statuses.
+    /// Updates every row of the rail, the grid's page, the header and the status bar from the
+    /// current statuses.
     fn update_rows(&self) {
         let Some(ui) = self.ui() else { return };
         let statuses = self.core.statuses();
         {
             let config = self.core.config.borrow();
             for (i, id) in self.row_ids.borrow().iter().enumerate() {
-                let (Some(s), Some(row)) = (config.stream(*id), self.rows.row_data(i)) else {
+                let Some(s) = config.stream(*id) else {
                     continue;
                 };
-                let status = statuses.iter().find(|st| st.id == *id);
-                let text = match (s.enabled, status) {
-                    (false, _) => "Disabled".to_owned(),
-                    (true, Some(st)) => status_text(st),
-                    (true, None) => "Starting...".to_owned(),
-                };
-                let address = s.url();
-                let enabled = if s.enabled { "Yes" } else { "No" };
-                for (col, value) in [s.name.as_str(), address.as_str(), text.as_str(), enabled]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if row.row_data(col).is_none_or(|item| item.text != value) {
-                        row.set_row_data(col, StandardListViewItem::from(value));
-                    }
+                let item = camera_item(s, statuses.iter().find(|st| st.id == *id));
+                if self.cameras.row_data(i).as_ref() != Some(&item) {
+                    self.cameras.set_row_data(i, item);
                 }
             }
         }
+        self.update_tiles(&statuses);
+
+        let total = self.row_ids.borrow().len();
+        let live = statuses
+            .iter()
+            .filter(|s| s.activity.is_streaming())
+            .count();
+        ui.set_any_live(live > 0);
+        ui.set_live_text(
+            match total {
+                0 => "No cameras".to_owned(),
+                1 => format!("{live} of 1 camera live"),
+                n => format!("{live} of {n} cameras live"),
+            }
+            .into(),
+        );
 
         let paused = if self.core.is_paused() {
             " (paused)"
@@ -487,155 +523,298 @@ impl App {
                 .filter(|s| s.vcam == VcamState::Ready)
                 .count();
             format!(
-                "{active} camera{} active{paused}",
+                "{active} virtual camera{} active{paused}",
                 if active == 1 { "" } else { "s" }
             )
         } else {
             format!("{}{paused}", rtspcam_platform::UNSUPPORTED_MESSAGE)
         };
-        let problems = statuses.iter().filter(|s| s.has_problem()).count();
+        let problems: Vec<&str> = statuses
+            .iter()
+            .filter(|s| s.has_problem())
+            .map(|s| s.name.as_str())
+            .collect();
         ui.set_status_cameras(cameras.into());
-        ui.set_status_errors(
-            if problems == 0 {
-                "No errors".to_owned()
-            } else {
-                format!("{problems} with errors")
-            }
-            .into(),
-        );
+        ui.set_status_errors(problems_text(&problems).into());
     }
 
     fn on_selection(self: &Rc<Self>) {
         let Some(ui) = self.ui() else { return };
-        let selected = self.selected_stream();
-        ui.set_has_selection(selected.is_some());
-        if let Some(s) = &selected {
-            ui.set_toggle_text(if s.enabled { "Stop" } else { "Start" }.into());
-        }
+        ui.set_has_selection(self.selected_id().is_some());
+        // Opening a camera from the grid changes the view too.
+        self.layout_changed();
+    }
+
+    // ----- the grid -----
+
+    /// The tab, the view, the page or the page size changed: shows the right page and the
+    /// pictures that go with it.
+    fn layout_changed(self: &Rc<Self>) {
+        self.update_rows();
+        self.set_picture_size();
         self.sync_preview();
-        self.update_info();
+        self.update_preview_message();
+        self.update_details();
     }
 
-    fn row_pressed(self: &Rc<Self>, row: i32) {
-        let now = Instant::now();
-        let double = self
-            .last_press
-            .get()
-            .is_some_and(|(r, at)| r == row && now - at < DOUBLE_PRESS);
-        self.last_press
-            .set(if double { None } else { Some((row, now)) });
-        if double {
-            self.edit_stream();
+    /// Fills the grid's open page, keeping the pictures of the cameras that stay on it.
+    fn update_tiles(&self, statuses: &[CameraStatus]) {
+        let Some(ui) = self.ui() else { return };
+        let ids = self.row_ids.borrow();
+        let per_page = Some(ui.get_per_page())
+            .filter(|n| PAGE_SIZES.contains(n))
+            .unwrap_or(DEFAULT_PAGE_SIZE) as usize;
+        let (page, pages) = page_of(ids.len(), per_page, ui.get_page());
+        ui.set_page_count(pages as i32);
+        ui.set_page(page as i32);
+        let first = page * per_page;
+        let shown = &ids[first.min(ids.len())..(first + per_page).min(ids.len())];
+        ui.set_range_text(
+            if shown.is_empty() {
+                "0".to_owned()
+            } else {
+                format!("{}–{}", first + 1, first + shown.len())
+            }
+            .into(),
+        );
+
+        let items: Vec<TileItem> = shown
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| {
+                let camera = self.cameras.row_data(first + i)?;
+                let meta = match statuses
+                    .iter()
+                    .find(|st| st.id == *id)
+                    .map(|st| &st.activity)
+                {
+                    Some(Activity::Running(StreamState::Streaming(stats))) => {
+                        format!("{}×{}", stats.decoded_size.0, stats.decoded_size.1)
+                    }
+                    _ => camera.chip.to_string(),
+                };
+                Some(TileItem {
+                    name: camera.name,
+                    state: camera.state,
+                    meta: meta.into(),
+                    camera: (first + i) as i32,
+                })
+            })
+            .collect();
+
+        let mut tile_ids = self.tile_ids.borrow_mut();
+        if *tile_ids == shown {
+            for (i, item) in items.into_iter().enumerate() {
+                if self.tiles.row_data(i).as_ref() != Some(&item) {
+                    self.tiles.set_row_data(i, item);
+                }
+            }
+            return;
         }
+        let images: Vec<Image> = shown
+            .iter()
+            .map(|id| {
+                tile_ids
+                    .iter()
+                    .position(|old| old == id)
+                    .and_then(|i| self.tile_images.row_data(i))
+                    .unwrap_or_default()
+            })
+            .collect();
+        *tile_ids = shown.to_vec();
+        self.tiles.set_vec(items);
+        self.tile_images.set_vec(images);
     }
 
-    // ----- preview and details -----
+    // ----- pictures and details -----
 
-    /// Previews the selected stream (which makes an on-demand stream connect) while the window
-    /// can be seen, and nothing otherwise.
+    /// Shows the pictures of the selected stream, or of the grid's open page (which makes
+    /// on-demand streams connect), while the cameras can be seen, and none otherwise.
     fn sync_preview(&self) {
         let Some(ui) = self.ui() else { return };
         let window = ui.window();
-        let visible = window.is_visible() && !window.is_minimized();
-        let want = visible
-            .then(|| self.selected_stream())
-            .flatten()
-            .filter(|s| s.enabled)
-            .map(|s| s.id);
-        if want == self.previewing.get() && (want.is_none() || self.preview.is_set()) {
+        let visible = window.is_visible() && !window.is_minimized() && ui.get_tab() == 0;
+        let grid = ui.get_view() == 1;
+        let wanted: Vec<Uuid> = {
+            let config = self.core.config.borrow();
+            let candidates = match (visible, grid) {
+                (false, _) => Vec::new(),
+                (true, true) => self.tile_ids.borrow().clone(),
+                (true, false) => self.selected_id().into_iter().collect(),
+            };
+            candidates
+                .into_iter()
+                .filter(|id| config.stream(*id).is_some_and(|s| s.enabled))
+                .collect()
+        };
+        // A camera may not exist yet (it was just enabled); the next tick tries again.
+        if !self.preview.show(&wanted, |id| self.core.open_preview(id)) {
             return;
         }
-        // The camera may not exist yet (it was just enabled); the next tick tries again.
-        let preview = want.and_then(|id| self.core.open_preview(id));
-        self.previewing.set(preview.as_ref().and(want));
-        self.preview.set(preview);
-        ui.set_preview_image(slint::Image::default());
+        // The worker draws every picture again; until then keep the ones that stay.
+        let mut pictures = self.pictures.borrow_mut();
+        pictures.retain(|id| wanted.contains(id));
+        if grid || !self.selected_id().is_some_and(|id| pictures.contains(&id)) {
+            ui.set_preview_image(Image::default());
+        }
+        for (i, id) in self.tile_ids.borrow().iter().enumerate() {
+            if !(grid && pictures.contains(id)) {
+                self.tile_images.set_row_data(i, Image::default());
+            }
+        }
+    }
+
+    /// Takes the pictures the preview worker made. Runs on the UI thread.
+    fn show_pictures(&self, batch: Vec<Picture>) {
+        let Some(ui) = self.ui() else { return };
+        let grid = ui.get_view() == 1;
+        let selected = self.selected_id();
+        for (id, picture) in batch {
+            {
+                let mut pictures = self.pictures.borrow_mut();
+                if picture.is_some() {
+                    pictures.insert(id);
+                } else {
+                    pictures.remove(&id);
+                }
+            }
+            let image = picture.map(Image::from_rgba8).unwrap_or_default();
+            if grid {
+                if let Some(i) = self.tile_ids.borrow().iter().position(|t| *t == id) {
+                    self.tile_images.set_row_data(i, image);
+                }
+            } else if selected == Some(id) {
+                ui.set_preview_image(image);
+            }
+        }
         self.update_preview_message();
     }
 
-    fn update_preview_message(&self) {
+    /// Tells the preview worker how large the pictures are shown, in physical pixels.
+    fn set_picture_size(&self) {
         let Some(ui) = self.ui() else { return };
-        let text = match self.preview.activity() {
-            Some(activity) if !self.preview.has_picture() => activity.summary(),
-            _ => String::new(),
+        let scale = ui.window().scale_factor();
+        let (width, height) = if ui.get_view() == 1 {
+            (ui.get_tile_width(), ui.get_tile_height())
+        } else {
+            (ui.get_preview_width(), ui.get_preview_height())
         };
-        if ui.get_preview_message() != text.as_str() {
-            ui.set_preview_message(text.into());
-        }
+        self.preview
+            .set_target((width * scale) as u32, (height * scale) as u32);
     }
 
-    fn update_info(&self) {
+    /// What the selected stream is doing, over the place for its picture while it has none.
+    fn update_preview_message(&self) {
+        let Some(ui) = self.ui() else { return };
+        let text = match self.selected_stream() {
+            None => String::new(),
+            Some(s) if self.pictures.borrow().contains(&s.id) => String::new(),
+            Some(s) if !s.enabled => "Stopped. Press Start to stream.".to_owned(),
+            Some(s) => self
+                .core
+                .status(s.id)
+                .map_or_else(|| "Starting...".to_owned(), |st| st.activity.summary()),
+        };
+        ui.set_preview_message(text.into());
+    }
+
+    /// Fills in the selected stream's name, state and the three cards.
+    fn update_details(&self) {
         let Some(ui) = self.ui() else { return };
         let Some(s) = self.selected_stream() else {
-            ui.set_info("Add a stream to get started.".into());
             return;
         };
         let status = self.core.status(s.id);
-        let mut lines = vec![
-            s.name.clone(),
-            s.url(),
+        let item = camera_item(&s, status.as_ref());
+        ui.set_selected_name(item.name);
+        ui.set_selected_state(item.state);
+        ui.set_selected_chip(item.chip);
+        ui.set_selected_address(s.url().into());
+        ui.set_toggle_text(if s.enabled { "Stop" } else { "Start" }.into());
+
+        // Virtual camera.
+        let (title, note) = match status.as_ref().map(|st| (&st.vcam, st.clients)) {
+            None if !s.enabled => ("Stopped".to_owned(), String::new()),
+            None | Some((VcamState::Pending, _)) => {
+                ("Creating the camera...".to_owned(), String::new())
+            }
+            Some((VcamState::Ready, clients)) => (
+                format!("“{}” is available to apps", s.name),
+                match clients {
+                    0 => String::new(),
+                    1 => "In use by 1 app".to_owned(),
+                    n => format!("In use by {n} apps"),
+                },
+            ),
+            Some((VcamState::Unsupported(why), _)) => (
+                "Not available on this computer".to_owned(),
+                format!("{why}."),
+            ),
+            Some((VcamState::Failed(why), _)) => {
+                ("The camera could not be created".to_owned(), why.clone())
+            }
+        };
+        ui.set_vcam_title(title.into());
+        ui.set_vcam_note(note.into());
+        ui.set_vcam_detail(
             format!(
-                "Output: {}, {}",
+                "{} · {}",
                 output_summary(&s.output, status.as_ref().map(|st| st.offered)),
                 if s.on_demand {
                     "on demand"
                 } else {
                     "always connected"
                 }
-            ),
-            String::new(),
-        ];
-        match &status {
-            None if !s.enabled => lines.push("Disabled. Press Start to turn it on.".to_owned()),
-            None => lines.push("Starting...".to_owned()),
-            Some(st) => {
-                lines.push(st.activity.summary());
-                if let Activity::Running(StreamState::Streaming(stats)) = &st.activity {
-                    lines.push(format!(
-                        "{} {}x{}, {:.1} fps, {:.1} Mbit/s, {}",
-                        stats.codec,
-                        stats.width,
-                        stats.height,
-                        stats.fps,
-                        stats.bitrate as f64 / 1e6,
-                        stats.decoder
-                    ));
-                    lines.extend(frame_rate_note(stats.fps, s.output.fps));
-                }
-                if let Some(hint) = st.activity.hint() {
-                    lines.push(hint);
-                }
-                match &st.vcam {
-                    VcamState::Pending => lines.push("Creating the camera...".to_owned()),
-                    VcamState::Ready => lines.push(format!(
-                        "Camera \"{}\" is available to apps{}.",
-                        s.name,
-                        if st.clients > 0 {
-                            format!(" ({} using it)", st.clients)
-                        } else {
-                            String::new()
-                        }
-                    )),
-                    VcamState::Unsupported(why) => lines.push(format!("{why}.")),
-                    VcamState::Failed(why) => {
-                        lines.push(format!("The camera could not be created: {why}"));
-                    }
-                }
-            }
-        }
-        let streaming = match status.as_ref().map(|st| &st.activity) {
+            )
+            .into(),
+        );
+
+        // Source.
+        let activity = status.as_ref().map(|st| &st.activity);
+        let streaming = match activity {
             Some(Activity::Running(StreamState::Streaming(stats))) => Some(stats),
             _ => None,
         };
+        let (title, detail, note) = match (streaming, activity) {
+            (Some(stats), _) => (
+                format!(
+                    "{} {}×{} · {:.1} fps · {:.1} Mbit/s",
+                    stats.codec,
+                    stats.width,
+                    stats.height,
+                    stats.fps,
+                    stats.bitrate as f64 / 1e6
+                ),
+                stats.decoder.clone(),
+                frame_rate_note(stats.fps, s.output.fps).unwrap_or_default(),
+            ),
+            (None, Some(activity)) => (
+                activity.summary(),
+                String::new(),
+                activity.hint().unwrap_or_default(),
+            ),
+            (None, None) if s.enabled => ("Starting...".to_owned(), String::new(), String::new()),
+            (None, None) => ("Not streaming".to_owned(), String::new(), String::new()),
+        };
+        ui.set_source_title(title.into());
+        ui.set_source_detail(detail.into());
+        ui.set_source_note(note.into());
+
+        // Latency.
         let mut latency = self.latency.borrow_mut();
-        let report = latency.update(s.id, streaming, Instant::now());
-        if !report.is_empty() {
-            lines.push(String::new());
-            lines.extend(report.iter().cloned());
-        }
-        let text = lines.join("\n");
-        if ui.get_info() != text.as_str() {
-            ui.set_info(text.into());
+        latency.update(s.id, streaming, Instant::now());
+        let (value, stats) = latency_stats(latency.figures());
+        ui.set_latency_value(value.into());
+        let stats: Vec<Stat> = stats
+            .into_iter()
+            .map(|(label, value)| Stat {
+                label: label.into(),
+                value: value.into(),
+            })
+            .collect();
+        let shown = ui.get_latency_stats();
+        if !shown.iter().eq(stats.iter().cloned()) {
+            ui.set_latency_stats(ModelRc::new(VecModel::from(stats)));
         }
     }
 
@@ -648,7 +827,7 @@ impl App {
             self.refresh_list();
         } else {
             self.update_rows();
-            self.update_info();
+            self.update_details();
         }
         if let Some(tray) = self.tray.borrow().as_ref() {
             tray.set_tip(self.tooltip().into());
@@ -676,12 +855,8 @@ impl App {
         if let Some(dark) = os_dark(&ui) {
             ui.set_os_dark(dark);
         }
-        // The preview is scaled to the box's size in physical pixels.
-        let scale = window.scale_factor();
-        self.preview.set_target(
-            (ui.get_preview_width() * scale) as u32,
-            (ui.get_preview_height() * scale) as u32,
-        );
+        // The pictures are scaled to the size they are shown at, which follows the window.
+        self.set_picture_size();
     }
 
     // ----- actions -----
@@ -910,12 +1085,219 @@ impl App {
     }
 }
 
-fn status_text(st: &CameraStatus) -> String {
-    match &st.vcam {
-        VcamState::Failed(why) => format!("Camera error: {why}"),
-        _ if st.clients > 0 && st.activity.is_streaming() => {
-            format!("In use by an app - {}", st.activity.summary())
+/// A stream's row in the rail.
+fn camera_item(stream: &StreamConfig, status: Option<&CameraStatus>) -> CameraItem {
+    let (state, chip) = cam_state(stream.enabled, status);
+    let url = stream.url();
+    let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    CameraItem {
+        name: stream.name.as_str().into(),
+        host: host.into(),
+        state,
+        chip: chip.into(),
+    }
+}
+
+/// The colour and the tag a stream gets in the rail and the grid.
+fn cam_state(enabled: bool, status: Option<&CameraStatus>) -> (CamState, &'static str) {
+    let Some(status) = status.filter(|_| enabled) else {
+        return if enabled {
+            (CamState::Idle, "STARTING")
+        } else {
+            (CamState::Off, "OFF")
+        };
+    };
+    if status.has_problem() {
+        return (CamState::Error, "ERROR");
+    }
+    match &status.activity {
+        Activity::Paused => (CamState::Off, "PAUSED"),
+        Activity::Idle | Activity::Running(StreamState::Idle) => (CamState::Idle, "IDLE"),
+        Activity::Running(StreamState::Connecting { .. }) => (CamState::Idle, "CONNECTING"),
+        Activity::Running(StreamState::Streaming(_)) => (CamState::Live, "LIVE"),
+        // Both count as problems, so they were handled above.
+        Activity::Invalid(_) | Activity::Running(StreamState::Retrying { .. }) => {
+            (CamState::Error, "ERROR")
         }
-        _ => st.activity.summary(),
+    }
+}
+
+/// The grid page to show and the number of pages, for `count` cameras at `per_page` a page
+/// when page `wanted` was asked for. There is always one page, even if it is empty.
+fn page_of(count: usize, per_page: usize, wanted: i32) -> (usize, usize) {
+    let pages = count.div_ceil(per_page.max(1)).max(1);
+    let page = usize::try_from(wanted).unwrap_or(0).min(pages - 1);
+    (page, pages)
+}
+
+/// The status bar's line about the streams that have a problem.
+fn problems_text(names: &[&str]) -> String {
+    match names {
+        [] => "No problems".to_owned(),
+        [name] => format!("1 problem: {name}"),
+        _ => format!("{} problems: {}", names.len(), names.join(", ")),
+    }
+}
+
+/// The latency card: the headline figure, and the smaller ones with their labels.
+fn latency_stats(figures: Option<&LatencyFigures>) -> (String, Vec<(String, String)>) {
+    let Some(f) = figures else {
+        return ("—".to_owned(), Vec::new());
+    };
+    (
+        format!("{} ms", f.latency.as_millis()),
+        vec![
+            (
+                "Behind live".to_owned(),
+                format!("{} ms {}", f.drift.as_millis(), f.trend),
+            ),
+            (
+                "Decoder".to_owned(),
+                format!("{:.1} ms", f.decode_time.as_secs_f64() * 1000.0),
+            ),
+            (
+                format!("Skipped ({} ms)", f.cap.as_millis()),
+                f.frames_skipped.to_string(),
+            ),
+            ("Resyncs".to_owned(), f.resyncs.to_string()),
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use rtspcam_pipeline::{StreamStats, VideoCodec};
+
+    use super::*;
+
+    fn status(activity: Activity, vcam: VcamState) -> CameraStatus {
+        CameraStatus {
+            id: Uuid::new_v4(),
+            name: "Porch".to_owned(),
+            activity,
+            vcam,
+            clients: 0,
+            previews: 0,
+            offered: (1280, 720, 30),
+        }
+    }
+
+    fn streaming() -> Activity {
+        Activity::Running(StreamState::Streaming(StreamStats {
+            codec: VideoCodec::H264,
+            decoder: String::new(),
+            width: 1280,
+            height: 720,
+            decoded_size: (640, 360),
+            fps: 30.0,
+            bitrate: 0,
+            latency: Duration::ZERO,
+            decode_time: Duration::ZERO,
+            drift: Duration::ZERO,
+            frames_decoded: 0,
+            decode_errors: 0,
+            packets_lost: 0,
+            frames_skipped: 0,
+            resyncs: 0,
+        }))
+    }
+
+    #[test]
+    fn rail_tags() {
+        let tag = |enabled, status: Option<CameraStatus>| cam_state(enabled, status.as_ref());
+        assert_eq!(tag(false, None), (CamState::Off, "OFF"));
+        // A stopped stream is off whatever its camera last reported.
+        assert_eq!(
+            tag(false, Some(status(streaming(), VcamState::Ready))),
+            (CamState::Off, "OFF")
+        );
+        assert_eq!(tag(true, None), (CamState::Idle, "STARTING"));
+        assert_eq!(
+            tag(true, Some(status(Activity::Idle, VcamState::Ready))),
+            (CamState::Idle, "IDLE")
+        );
+        assert_eq!(
+            tag(true, Some(status(Activity::Paused, VcamState::Ready))),
+            (CamState::Off, "PAUSED")
+        );
+        assert_eq!(
+            tag(true, Some(status(streaming(), VcamState::Ready))),
+            (CamState::Live, "LIVE")
+        );
+        assert_eq!(
+            tag(
+                true,
+                Some(status(
+                    Activity::Running(StreamState::Connecting { attempt: 1 }),
+                    VcamState::Pending
+                ))
+            ),
+            (CamState::Idle, "CONNECTING")
+        );
+        assert_eq!(
+            tag(
+                true,
+                Some(status(
+                    Activity::Invalid("no such protocol".to_owned()),
+                    VcamState::Ready
+                ))
+            ),
+            (CamState::Error, "ERROR")
+        );
+        // The stream is fine but its virtual camera isn't.
+        assert_eq!(
+            tag(
+                true,
+                Some(status(streaming(), VcamState::Failed("denied".to_owned())))
+            ),
+            (CamState::Error, "ERROR")
+        );
+    }
+
+    #[test]
+    fn grid_pages() {
+        assert_eq!(page_of(0, 9, 0), (0, 1));
+        assert_eq!(page_of(9, 9, 0), (0, 1));
+        assert_eq!(page_of(14, 9, 1), (1, 2));
+        assert_eq!(page_of(14, 4, 3), (3, 4));
+        // A page that no longer exists (cameras were removed, or the pages got larger).
+        assert_eq!(page_of(14, 16, 3), (0, 1));
+        assert_eq!(page_of(14, 9, -1), (0, 2));
+    }
+
+    #[test]
+    fn status_bar_problems() {
+        assert_eq!(problems_text(&[]), "No problems");
+        assert_eq!(problems_text(&["Loft"]), "1 problem: Loft");
+        assert_eq!(problems_text(&["Loft", "Porch"]), "2 problems: Loft, Porch");
+    }
+
+    #[test]
+    fn latency_card() {
+        assert_eq!(latency_stats(None), ("—".to_owned(), Vec::new()));
+        let figures = LatencyFigures {
+            latency: Duration::from_millis(8),
+            decode_time: Duration::from_micros(8300),
+            drift: Duration::from_millis(9),
+            trend: "steady",
+            cap: Duration::from_millis(350),
+            frames_skipped: 61,
+            resyncs: 0,
+        };
+        let (value, stats) = latency_stats(Some(&figures));
+        assert_eq!(value, "8 ms");
+        let stats: Vec<(&str, &str)> = stats
+            .iter()
+            .map(|(label, value)| (label.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            stats,
+            [
+                ("Behind live", "9 ms steady"),
+                ("Decoder", "8.3 ms"),
+                ("Skipped (350 ms)", "61"),
+                ("Resyncs", "0"),
+            ]
+        );
     }
 }

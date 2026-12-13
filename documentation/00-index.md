@@ -28,6 +28,10 @@ Section numbers (§) refer to the headings inside each document.
 - **Latency:** streams measure their drift behind live and catch up past a 350 ms cap; the DLL
   reports `MEError` instead of losing a request token (issues #20, #21,
   [22](22-progress-issues-20-21.md), 2026-10-12).
+- **Main window:** redesigned on 2026-12-13 ([23](23-progress-ui-redesign.md)): a dark
+  "control room" look (with a light one), a camera rail, a single view with cards and a grid of
+  4 to 16 live cameras a page; the exe now has its icon embedded. Checked on Linux with test
+  streams; not yet seen on Windows or macOS.
 - **Discord Tab** (`feat/audio-tab`, [19](19-discord-tab-plan.md)): a Discord voice bot in a
   second tab. Phases D0–D4 ([20](20-progress-discord-tab.md)) and D5, D6, D8
   ([21](21-progress-discord-tab-d5-d8.md)) are built, 2026-10-12: send a device's sound, hear
@@ -63,6 +67,7 @@ Section numbers (§) refer to the headings inside each document.
 | 20 | [20-progress-discord-tab.md](20-progress-discord-tab.md) | Progress | Discord Tab phases D0–D4 of 19 | **Current** D0 results (versions, loopback, build cost, CRT fix), `rtspcam-audio`, `rtspcam-discord` (session state machine, backend), `discord.json` (`JsonStore`), the tab |
 | 21 | [21-progress-discord-tab-d5-d8.md](21-progress-discord-tab-d5-d8.md) | Progress | Discord Tab phases D5, D6, D8 of 19 | **Current** checks against Discord, the missing PCM codec (nothing was sent), hearing the channel (mix, decode only while listening), per-server auto-join and follow, stage speaker requests, leave server, packaging checks |
 | 22 | [22-progress-issues-20-21.md](22-progress-issues-20-21.md) | Progress | Issues #20, #21 (17 §3.1, §3.3) | **Current** drift in `StreamStats`, latency cap (skip, then resync at a key frame), `MEError` when a sample can't be sent |
+| 23 | [23-progress-ui-redesign.md](23-progress-ui-redesign.md) | Progress | Main window redesign, grid view, app icon | **Current** look of the main window (`theme.slint`), the camera rail, single and grid views, one preview worker for many streams, the icon embedded in the exe and its CI check |
 
 ### Which documents are current
 
@@ -84,7 +89,8 @@ Later documents correct earlier ones. When they disagree, the later one wins:
 | Low-hanging fixes 15 §4.1–4.3 and 4.5 (proposed) | Built: [16](16-progress-issue-12.md); 15 §4.4 still open |
 | Advertised formats "1080p/720p/480p at 30 and 15 fps", 24 media types (03, 15, 16) | 60 fps added and a "Source" size: 36 (or 48) types, [18 §1](18-progress-issue-13.md#1-what-was-done) |
 | Latency cap and lost request token, 17 §3.1 and §3.3 (proposed) | Built: [22](22-progress-issues-20-21.md) |
-| Next free document number (04, 05, 06, 07, 13) | 23. A Phase 0 decision record was never written; [06 §1](06-checkpoint-2026-10-09.md#1-phase-status) explains where each spike was covered. |
+| Stream table, toolbar, menu bar and text details in the main window (10, README before 2026-12-13) | Camera rail, single and grid views, cards: [23](23-progress-ui-redesign.md) |
+| Next free document number (04, 05, 06, 07, 13) | 24. A Phase 0 decision record was never written; [06 §1](06-checkpoint-2026-10-09.md#1-phase-status) explains where each spike was covered. |
 
 ## 3. Reading order by task
 
