@@ -62,6 +62,13 @@ jobs:
       - name: Build release
         run: cargo build --workspace --release --locked
 
+      # The app's build.rs embeds crates/rtspcam-app/assets/icon.ico; without it Explorer, the
+      # taskbar and the installer's shortcuts show a blank icon.
+      - name: Check the app icon is in the exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/check-icon.ps1 target/release/rtspcam.exe
+
       - name: Upload binaries (Windows)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4

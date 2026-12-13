@@ -1,0 +1,303 @@
+// The look of the main window: colours for the dark ("control room") and light themes, the
+// fonts, and the small controls built from them. The dialogs and the Discord tab use Slint's
+// standard widgets, which follow the same light/dark setting.
+
+import { Palette } from "std-widgets.slint";
+
+// Inter for text, JetBrains Mono for addresses and figures. Both are embedded, so the window
+// looks the same on every OS.
+import "../../rtspcam-engine/assets/Inter-VariableFont.ttf";
+import "../assets/fonts/JetBrainsMono-Regular.ttf";
+import "../assets/fonts/JetBrainsMono-Medium.ttf";
+
+// What a camera is doing, as far as its colour goes.
+export enum CamState { live, idle, off, error }
+
+export global Ui {
+    // Set by the main window (which knows what the OS uses when the theme follows it).
+    in-out property <bool> dark: true;
+    out property <string> mono: "JetBrains Mono";
+
+    out property <color> bg: dark ? #0b0d10 : #f4f5f7;
+    // Header, camera rail and status bar.
+    out property <color> surface: dark ? #0e1014 : #ffffff;
+    // Cards.
+    out property <color> panel: dark ? #12151a : #ffffff;
+    // Buttons and segmented controls.
+    out property <color> raised: dark ? #15181d : #ffffff;
+    out property <color> raised-hover: dark ? #1c2027 : #f1f3f5;
+    out property <color> seg-bg: dark ? #15181d : #e9ecef;
+    out property <color> seg-on: dark ? #262b33 : #ffffff;
+    out property <color> border: dark ? #1f242b : #dde1e6;
+    out property <color> border-strong: dark ? #262b33 : #cdd3da;
+    out property <color> text: dark ? #e6e8eb : #15181d;
+    out property <color> text-strong: dark ? #f3f4f6 : #0b0d10;
+    out property <color> text-2: dark ? #c7ccd3 : #3c444e;
+    out property <color> muted: dark ? #9aa3af : #5d6672;
+    out property <color> faint: dark ? #8a93a0 : #6b7480;
+    out property <color> ghost: dark ? #4a525e : #a9b0b9;
+    out property <color> accent: #ffb224;
+    out property <color> on-accent: #1a1200;
+    // The accent as a text colour.
+    out property <color> accent-ink: dark ? #ffb224 : #8a5a00;
+    out property <color> selected-bg: dark ? #1c1a14 : #fff5dc;
+    out property <color> selected-border: dark ? #ffb22466 : #e3a51f;
+    out property <color> preview-bg: dark ? #111418 : #e3e6ea;
+    out property <color> danger-bg: dark ? #1a1214 : #fdf1f1;
+    out property <color> danger-border: dark ? #3a2326 : #f0c4c6;
+    out property <color> danger-text: dark ? #ff8a8f : #c4262e;
+
+    pure public function dot(s: CamState) -> color {
+        s == CamState.live ? (dark ? #3dd68c : #1fa866) : s == CamState.error ? (dark ? #ff6369 : #dc3d43) : s == CamState.idle ? #8a93a0 : (dark ? #4a525e : #b4bac2)
+    }
+    pure public function chip-bg(s: CamState) -> color {
+        s == CamState.live ? (dark ? #123524 : #dcf5e7) : s == CamState.error ? (dark ? #3a1619 : #fde6e7) : s == CamState.idle ? (dark ? #1d2128 : #e9ecef) : (dark ? #16191d : #f0f1f3)
+    }
+    pure public function chip-text(s: CamState) -> color {
+        s == CamState.live ? (dark ? #5ff0a6 : #0c7040) : s == CamState.error ? (dark ? #ff9a9e : #c4262e) : s == CamState.idle ? (dark ? #b0b7c1 : #4f5863) : (dark ? #8a93a0 : #6b7480)
+    }
+}
+
+// An icon drawn in one colour.
+export component Icon inherits Image {
+    in property <length> size: 16px;
+    width: self.size;
+    height: self.size;
+    image-fit: contain;
+    accessible-role: none;
+}
+
+// Text in the monospace font.
+export component Mono inherits Text {
+    font-family: Ui.mono;
+    color: Ui.text;
+    vertical-alignment: center;
+}
+
+// A small heading in capitals, as on the cards.
+export component Caption inherits Text {
+    color: Ui.muted;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.9px;
+}
+
+// The status light. A live camera's has a halo.
+export component Dot inherits Rectangle {
+    in property <CamState> state;
+    width: 14px;
+    height: 14px;
+    Rectangle {
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Ui.dot(root.state).with-alpha(0.2);
+        visible: root.state == CamState.live;
+    }
+
+    Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: Ui.dot(root.state);
+    }
+}
+
+// LIVE, IDLE, OFF, ERROR and the like.
+export component Chip inherits Rectangle {
+    in property <CamState> state;
+    in property <string> text;
+    width: label.preferred-width + 14px;
+    height: 20px;
+    border-radius: 5px;
+    background: Ui.chip-bg(root.state);
+    label := Text {
+        text: root.text;
+        font-family: Ui.mono;
+        font-size: 10px;
+        font-weight: 500;
+        letter-spacing: 0.6px;
+        color: Ui.chip-text(root.state);
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+export enum ButtonKind { normal, primary, danger }
+
+// A button with an icon, a text, or both. Space and Enter press it when it has the focus.
+export component ToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    // What a screen reader says, for a button without text.
+    in property <string> label: root.text;
+    in property <ButtonKind> kind: ButtonKind.normal;
+    in property <bool> enabled: true;
+    in property <length> size: 34px;
+    in property <length> icon-size: 14px;
+    in property <length> font-size: 13px;
+    in property <length> pad: 12px;
+    callback clicked();
+
+    property <bool> has-icon: root.icon.width > 0;
+    property <color> ink: root.kind == ButtonKind.primary ? Ui.on-accent : root.kind == ButtonKind.danger ? Ui.danger-text : (root.text == "" ? Ui.text-2 : Ui.text);
+
+    height: root.size;
+    width: root.text == "" ? root.size : content.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 8px;
+    border-width: root.kind == ButtonKind.primary ? 0px : 1px;
+    border-color: focus.has-focus ? Ui.accent : root.kind == ButtonKind.danger ? Ui.danger-border : Ui.border-strong;
+    background: root.kind == ButtonKind.primary ? (touch.has-hover ? Ui.accent.brighter(0.12) : Ui.accent) : root.kind == ButtonKind.danger ? Ui.danger-bg : (touch.has-hover ? Ui.raised-hover : Ui.raised);
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    content := HorizontalLayout {
+        padding-left: root.text == "" ? 0px : root.pad;
+        padding-right: root.text == "" ? 0px : root.pad;
+        spacing: 6px;
+        alignment: center;
+        if root.has-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                size: root.icon-size;
+                colorize: root.ink;
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.font-size;
+            font-weight: root.kind == ButtonKind.primary ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// One choice of a segmented control.
+export component Segment inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> on;
+    // The chosen one's text in the accent colour (the view switch) or plain (the sections).
+    in property <bool> accent;
+    in property <length> pad: 12px;
+    callback clicked();
+
+    property <color> ink: root.on ? (root.accent ? Ui.accent-ink : Ui.text-strong) : Ui.muted;
+
+    height: 30px;
+    width: content.preferred-width;
+    border-radius: 7px;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: Ui.accent;
+    background: root.on ? Ui.seg-on : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    content := HorizontalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: 6px;
+        alignment: center;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                size: 15px;
+                colorize: root.ink;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: 13px;
+            font-weight: root.on ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The frame around a group of segments.
+export component Segments inherits Rectangle {
+    in property <length> pad: 3px;
+    width: row.preferred-width;
+    height: 30px + 2 * root.pad;
+    border-radius: 9px;
+    background: Ui.seg-bg;
+    row := HorizontalLayout {
+        padding: root.pad;
+        spacing: 2px;
+        @children
+    }
+}
+
+// A card with a heading.
+export component Card inherits Rectangle {
+    in property <string> title;
+    background: Ui.panel;
+    border-width: 1px;
+    border-color: Ui.border;
+    border-radius: 12px;
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: 4px;
+        Caption {
+            text: root.title;
+            height: 20px;
+            vertical-alignment: top;
+        }
+
+        @children
+    }
+}

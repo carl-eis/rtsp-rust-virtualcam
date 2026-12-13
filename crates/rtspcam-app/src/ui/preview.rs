@@ -1,40 +1,56 @@
-//! The live preview: a worker thread takes the selected stream's newest picture, scales it to
-//! the preview box and converts it to RGBA, then hands the finished image to the UI thread.
+//! The live pictures: a worker thread takes the newest picture of every stream on show (the
+//! selected one, or the grid's open page), scales each to the size it is shown at and converts
+//! it to RGBA, then hands the finished images to the UI thread.
 //!
-//! The UI thread never touches the pipeline or does pixel work: it only swaps in an image that
-//! is ready. At most one image is on its way to the UI at a time, so a busy UI is never queued
-//! up with stale pictures, and pictures arrive at most at [`FRAME_INTERVAL`].
+//! The UI thread never touches the pipeline or does pixel work: it only swaps in images that
+//! are ready. At most one batch of images is on its way to the UI at a time, so a busy UI is
+//! never queued up with stale pictures. One stream is drawn at about a camera's display rate;
+//! several share the worker and are drawn less often, and at the size of a grid tile, which
+//! also lets the decoder make smaller pictures when nothing else needs large ones.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rtspcam_core::FitMode;
-use rtspcam_engine::{Activity, Preview};
+use rtspcam_engine::Preview;
 use rtspcam_pipeline::scale::nv12_to_rgba;
 use rtspcam_pipeline::{Frame, Matrix, Scaler};
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Rgba8Pixel, SharedPixelBuffer};
+use uuid::Uuid;
 
-use super::generated::MainWindow;
-
-/// How often the worker looks for a new picture (about the display rate of a camera).
+/// How often the worker looks for a new picture of a single stream (about the display rate
+/// of a camera).
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// The same for several streams at once (the grid): about 12 pictures a second each.
+const GRID_INTERVAL: Duration = Duration::from_millis(80);
+
+/// A stream's new picture, or `None` when it has stopped having one.
+pub(crate) type Picture = (Uuid, Option<SharedPixelBuffer<Rgba8Pixel>>);
 
 #[derive(Default)]
 struct Shared {
-    /// The stream being previewed. Dropping it releases an on-demand stream.
-    current: Mutex<Option<Arc<Preview>>>,
-    /// The preview box in physical pixels.
+    /// The streams on show. Dropping a [`Preview`] releases an on-demand stream.
+    slots: Mutex<Vec<(Uuid, Arc<Preview>)>>,
+    /// The size each picture is shown at, in physical pixels.
     target: Mutex<(u32, u32)>,
-    /// Bumped whenever the previewed stream changes, so late pictures of the old one are
+    /// Bumped whenever the set of streams changes, so late pictures for the old set are
     /// thrown away.
     generation: AtomicU64,
-    /// An image is on its way to the UI thread.
+    /// A batch of images is on its way to the UI thread.
     pending: AtomicBool,
-    /// The last thing handed to the UI was a picture (not "nothing").
-    has_picture: AtomicBool,
     stop: AtomicBool,
+}
+
+impl Shared {
+    fn slots(&self) -> Vec<(Uuid, Arc<Preview>)> {
+        self.slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// Owns the preview worker. Dropping it stops the worker.
@@ -44,43 +60,46 @@ pub(crate) struct PreviewFeed {
 }
 
 impl PreviewFeed {
-    pub(crate) fn start(ui: slint::Weak<MainWindow>) -> Self {
+    /// Starts the worker. `deliver` is called on the UI thread with each batch of pictures.
+    pub(crate) fn start(deliver: impl Fn(Vec<Picture>) + Send + Sync + 'static) -> Self {
         let shared = Arc::new(Shared::default());
         let worker = shared.clone();
+        let deliver: Arc<Deliver> = Arc::new(deliver);
         let thread = thread::Builder::new()
             .name("preview".into())
-            .spawn(move || run(&worker, &ui))
+            .spawn(move || run(&worker, &deliver))
             .map_err(|e| tracing::error!(error = %e, "could not start the preview"))
             .ok();
         Self { shared, thread }
     }
 
-    /// Previews `preview` instead of whatever was shown (`None`: nothing).
-    pub(crate) fn set(&self, preview: Option<Preview>) {
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
-        self.shared.has_picture.store(false, Ordering::SeqCst);
-        *self
+    /// Shows the streams `wanted` instead of whatever was shown, and returns whether that
+    /// changed anything. Streams already on show stay open (an on-demand stream doesn't
+    /// reconnect); the others are opened with `open`, which may fail (the camera doesn't
+    /// exist yet), in which case the next call tries again.
+    pub(crate) fn show(&self, wanted: &[Uuid], open: impl Fn(Uuid) -> Option<Preview>) -> bool {
+        let mut slots = self
             .shared
-            .current
+            .slots
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = preview.map(Arc::new);
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut old = std::mem::take(&mut *slots);
+        let before: Vec<Uuid> = old.iter().map(|(id, _)| *id).collect();
+        for &id in wanted {
+            let slot = match old.iter().position(|(have, _)| *have == id) {
+                Some(i) => Some(old.swap_remove(i)),
+                None => open(id).map(|preview| (id, Arc::new(preview))),
+            };
+            slots.extend(slot);
+        }
+        let changed = !slots.iter().map(|(id, _)| id).eq(before.iter());
+        if changed {
+            self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        changed
     }
 
-    pub(crate) fn is_set(&self) -> bool {
-        self.current().is_some()
-    }
-
-    /// The previewed stream's state, for the message shown when there is no picture.
-    pub(crate) fn activity(&self) -> Option<Activity> {
-        self.current().map(|p| p.activity())
-    }
-
-    /// Whether a picture is showing.
-    pub(crate) fn has_picture(&self) -> bool {
-        self.shared.has_picture.load(Ordering::SeqCst)
-    }
-
-    /// The preview box's size in physical pixels.
+    /// The size each picture is shown at, in physical pixels.
     pub(crate) fn set_target(&self, width: u32, height: u32) {
         *self
             .shared
@@ -88,93 +107,84 @@ impl PreviewFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = (width, height);
     }
-
-    fn current(&self) -> Option<Arc<Preview>> {
-        self.shared
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
 }
 
 impl Drop for PreviewFeed {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        self.set(None);
+        self.show(&[], |_| None);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn run(shared: &Arc<Shared>, ui: &slint::Weak<MainWindow>) {
+type Deliver = dyn Fn(Vec<Picture>) + Send + Sync;
+
+fn run(shared: &Arc<Shared>, deliver: &Arc<Deliver>) {
     let mut scaler = Scaler::new();
     let mut rgba = Vec::new();
-    // The picture last converted, and for which stream and size.
-    let mut last: Option<(Arc<Frame>, u64, (u32, u32))> = None;
+    // The picture last converted for each stream, and for which set of streams and size.
+    let mut last: HashMap<Uuid, Arc<Frame>> = HashMap::new();
+    let mut seen = (0, (0, 0));
+    let mut interval = FRAME_INTERVAL;
     while !shared.stop.load(Ordering::SeqCst) {
-        thread::sleep(FRAME_INTERVAL);
+        thread::sleep(interval);
         if shared.pending.load(Ordering::SeqCst) {
-            continue; // the UI hasn't taken the last one yet
+            continue; // the UI hasn't taken the last batch yet
         }
         let generation = shared.generation.load(Ordering::SeqCst);
-        let preview = shared
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let slots = shared.slots();
         let target = *shared.target.lock().unwrap_or_else(PoisonError::into_inner);
-        let frame = preview
-            .as_ref()
-            .and_then(|p| p.latest_for(target.0, target.1));
-        drop(preview);
-
-        let Some(frame) = frame else {
-            // Nothing to show: clear the picture once.
-            if last.take().is_some() || shared.has_picture.swap(false, Ordering::SeqCst) {
-                deliver(shared, ui, generation, None);
-            }
-            continue;
+        interval = if slots.len() > 1 {
+            GRID_INTERVAL
+        } else {
+            FRAME_INTERVAL
         };
-        if last
-            .as_ref()
-            .is_some_and(|(f, g, t)| Arc::ptr_eq(f, &frame) && *g == generation && *t == target)
-        {
-            continue;
+        if seen != (generation, target) {
+            // Another set of streams or another size: draw every picture again.
+            seen = (generation, target);
+            last.clear();
         }
-        let Some((w, h)) = fit_within(frame.width(), frame.height(), target) else {
-            continue; // the preview box isn't laid out yet
-        };
-        let scaled = scaler.scale(&frame, w, h, FitMode::Stretch);
-        nv12_to_rgba(&scaled, Matrix::for_frame(&frame), &mut rgba);
-        let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-        buffer.make_mut_bytes().copy_from_slice(&rgba);
-        last = Some((frame, generation, target));
-        deliver(shared, ui, generation, Some(buffer));
+
+        let mut batch = Vec::new();
+        for (id, preview) in &slots {
+            let Some(frame) = preview.latest_for(target.0, target.1) else {
+                // Nothing to show: clear the picture once.
+                if last.remove(id).is_some() {
+                    batch.push((*id, None));
+                }
+                continue;
+            };
+            if last.get(id).is_some_and(|f| Arc::ptr_eq(f, &frame)) {
+                continue;
+            }
+            let Some((w, h)) = fit_within(frame.width(), frame.height(), target) else {
+                continue; // the place for the picture isn't laid out yet
+            };
+            let scaled = scaler.scale(&frame, w, h, FitMode::Stretch);
+            nv12_to_rgba(&scaled, Matrix::for_frame(&frame), &mut rgba);
+            let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+            buffer.make_mut_bytes().copy_from_slice(&rgba);
+            last.insert(*id, frame);
+            batch.push((*id, Some(buffer)));
+        }
+        drop(slots);
+        if !batch.is_empty() {
+            send(shared, deliver, generation, batch);
+        }
     }
 }
 
-/// Hands a picture (or "no picture") to the UI thread, unless the previewed stream changed in
-/// the meantime.
-fn deliver(
-    shared: &Arc<Shared>,
-    ui: &slint::Weak<MainWindow>,
-    generation: u64,
-    picture: Option<SharedPixelBuffer<Rgba8Pixel>>,
-) {
+/// Hands pictures to the UI thread, unless the set of streams changed in the meantime.
+fn send(shared: &Arc<Shared>, deliver: &Arc<Deliver>, generation: u64, batch: Vec<Picture>) {
     shared.pending.store(true, Ordering::SeqCst);
-    let (shared, ui) = (shared.clone(), ui.clone());
+    let (shared, deliver) = (shared.clone(), deliver.clone());
     let sent = slint::invoke_from_event_loop(move || {
         shared.pending.store(false, Ordering::SeqCst);
-        if shared.generation.load(Ordering::SeqCst) != generation {
-            return;
+        if shared.generation.load(Ordering::SeqCst) == generation {
+            deliver(batch);
         }
-        let Some(ui) = ui.upgrade() else { return };
-        shared
-            .has_picture
-            .store(picture.is_some(), Ordering::SeqCst);
-        ui.set_preview_image(picture.map(Image::from_rgba8).unwrap_or_default());
     });
     if sent.is_err() {
         // The event loop has ended: the app is quitting, and `pending` stays set.

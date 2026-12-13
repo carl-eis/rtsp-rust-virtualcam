@@ -1,8 +1,10 @@
 // RTSP Cam's window and tray icon. The Rust side (src/ui/) fills in the properties and handles
 // the callbacks; this file only lays things out.
 
-import { Button, Palette, StandardTableView, TabWidget } from "std-widgets.slint";
-import { Label } from "common.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
+import {
+    ButtonKind, CamState, Caption, Card, Chip, Dot, Icon, Mono, Segment, Segments, ToolButton, Ui,
+} from "theme.slint";
 import {
     DiscoverDialog, DiscoverSheet, MessageDialog, MessageSheet, PictureDialog, PictureSheet,
     SettingsDialog, SettingsSheet, StreamDialog, StreamSheet,
@@ -14,6 +16,296 @@ export { DiscordTab, DiscoverDialog, MessageDialog, PictureDialog, SettingsDialo
 // The `theme` setting.
 export enum Theme { system, light, dark }
 
+// A camera in the rail.
+export struct CameraItem {
+    name: string,
+    // The address without the scheme.
+    host: string,
+    state: CamState,
+    // LIVE, IDLE, OFF, ERROR, ...
+    chip: string,
+}
+
+// A camera on the open page of the grid.
+export struct TileItem {
+    name: string,
+    state: CamState,
+    // The picture's size while live, otherwise the state.
+    meta: string,
+    // Its row in the rail.
+    camera: int,
+}
+
+// A figure with its label, on the latency card.
+export struct Stat {
+    label: string,
+    value: string,
+}
+
+// A row of the camera rail.
+component RailRow inherits Rectangle {
+    in property <CameraItem> camera;
+    in property <bool> selected;
+    callback clicked();
+    callback double-clicked();
+
+    height: 52px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.selected ? Ui.selected-border : focus.has-focus ? Ui.accent : transparent;
+    background: root.selected ? Ui.selected-bg : touch.has-hover ? Ui.raised-hover : transparent;
+    accessible-role: list-item;
+    accessible-label: root.camera.name + ", " + root.camera.chip;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+        double-clicked => {
+            root.double-clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Dot {
+                state: root.camera.state;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.camera.name;
+                color: Ui.text-strong;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            Mono {
+                text: root.camera.host;
+                color: Ui.faint;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Chip {
+                state: root.camera.state;
+                text: root.camera.chip;
+            }
+        }
+    }
+}
+
+// A camera in the grid: its picture, with its name and state along the bottom.
+component Tile inherits Rectangle {
+    in property <TileItem> tile;
+    in property <image> picture;
+    in property <bool> selected;
+    callback clicked();
+
+    border-radius: 10px;
+    background: Ui.panel;
+    clip: true;
+    accessible-role: button;
+    accessible-label: "Open " + root.tile.name;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    if root.picture.width == 0: Icon {
+        source: @image-url("icons/camera.svg");
+        size: min(28px, root.height / 3);
+        colorize: Ui.ghost;
+    }
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.picture;
+        image-fit: contain;
+    }
+
+    Rectangle {
+        y: parent.height - self.height;
+        height: 30px;
+        background: #000000a6;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Dot {
+                    state: root.tile.state;
+                }
+            }
+
+            Text {
+                text: root.tile.name;
+                color: #f3f4f6;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            Mono {
+                text: root.tile.meta;
+                color: #c7ccd3;
+                font-size: 10px;
+            }
+        }
+    }
+
+    // On top, so the frame isn't covered by the picture.
+    Rectangle {
+        border-radius: 10px;
+        border-width: root.selected || focus.has-focus ? 2px : 1px;
+        border-color: root.selected || focus.has-focus ? Ui.accent : touch.has-hover ? Ui.border-strong.brighter(0.5) : Ui.border;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// How many cameras a grid page shows.
+component PerPagePicker inherits Rectangle {
+    in property <int> value;
+    callback picked(int);
+
+    width: 132px;
+    height: 34px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: focus.has-focus ? Ui.accent : Ui.border-strong;
+    background: touch.has-hover ? Ui.raised-hover : Ui.raised;
+    accessible-role: combobox;
+    accessible-label: "Cameras per page";
+    accessible-value: root.value + " cameras";
+    accessible-action-default => {
+        popup.show();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                popup.show();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            popup.show();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        Text {
+            text: root.value + " cameras";
+            color: Ui.text;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: @image-url("icons/chevron-down.svg");
+                size: 14px;
+                colorize: Ui.muted;
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        y: root.height + 4px;
+        width: root.width;
+        height: 4 * 32px + 10px;
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Ui.border-strong;
+            background: Ui.raised;
+            drop-shadow-blur: 16px;
+            drop-shadow-color: #00000060;
+        }
+
+        VerticalLayout {
+            padding: 5px;
+            for n in [4, 9, 12, 16]: Rectangle {
+                height: 32px;
+                border-radius: 6px;
+                background: option.has-hover ? Ui.raised-hover : transparent;
+                accessible-role: list-item;
+                accessible-label: n + " cameras";
+                option := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.picked(n);
+                    }
+                }
+
+                Text {
+                    x: 8px;
+                    text: n + " cameras";
+                    color: n == root.value ? Ui.accent-ink : Ui.text;
+                    font-size: 13px;
+                    font-weight: n == root.value ? 600 : 400;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     in property <Theme> theme;
     // Whether the OS is in dark mode, as winit last reported it. Only used once `theme` has
@@ -21,21 +313,58 @@ export component MainWindow inherits Window {
     // that it reports what was set (`unknown` for "follow the OS").
     in property <bool> os-dark;
     out property <bool> dark: Palette.color-scheme == ColorScheme.unknown ? root.os-dark : Palette.color-scheme == ColorScheme.dark;
-    // One row per stream: Name, Address, Status, Enabled.
-    in property <[[StandardListViewItem]]> rows;
-    in-out property <int> current-row: -1;
+
+    // 0: Cameras, 1: Discord.
+    in-out property <int> tab;
+    // 0: one camera, 1: the grid.
+    in-out property <int> view;
+    in property <string> version;
+    // "3 of 14 cameras live", and whether any is.
+    in property <string> live-text;
+    in property <bool> any-live;
+    in property <string> status-cameras;
+    in property <string> status-errors;
+
+    // ----- the rail -----
+    in property <[CameraItem]> cameras;
+    in-out property <int> selected: -1;
     in property <bool> has-selection;
+
+    // ----- one camera -----
+    in property <string> selected-name;
+    in property <CamState> selected-state;
+    in property <string> selected-chip;
+    in property <string> selected-address;
+    // The Start/Stop button.
     in property <string> toggle-text: "Stop";
-    in property <string> info;
     in property <image> preview-image;
     // Shown over the preview when there is no picture.
     in property <string> preview-message;
-    out property <length> preview-width: preview-box.width;
-    out property <length> preview-height: preview-box.height;
-    // 0: Cameras, 1: Discord.
-    in-out property <int> tab;
-    in property <string> status-cameras;
-    in property <string> status-errors;
+    out property <length> preview-width: grid.preview-width;
+    out property <length> preview-height: grid.preview-height;
+    // The cards. `*-note` lines are hints and problems, and may be empty.
+    in property <string> vcam-title;
+    in property <string> vcam-detail;
+    in property <string> vcam-note;
+    in property <string> source-title;
+    in property <string> source-detail;
+    in property <string> source-note;
+    in property <string> latency-value: "—";
+    in property <[Stat]> latency-stats;
+
+    // ----- the grid -----
+    // 4, 9, 12 or 16.
+    in-out property <int> per-page: 9;
+    in-out property <int> page;
+    in property <int> page-count: 1;
+    // "1–9".
+    in property <string> range-text;
+    in property <[TileItem]> tiles;
+    // The picture of each tile (an empty image while it has none).
+    in property <[image]> tile-images;
+    out property <length> tile-width: grid.tile-width;
+    out property <length> tile-height: grid.tile-height;
+
     // A dialog is open: the window behind it doesn't take input.
     out property <bool> modal: StreamDialog.open || DiscoverDialog.open || PictureDialog.open || SettingsDialog.open || MessageDialog.open;
 
@@ -51,250 +380,854 @@ export component MainWindow inherits Window {
     callback quit();
     callback open-logs();
     callback about();
-    callback row-selected(int);
-    // A left-button press on a row (double presses edit the stream).
-    callback row-pressed(int);
+    // Another camera was picked (`selected` has changed).
+    callback camera-selected();
+    // The tab, the view, the page or the page size changed.
+    callback layout-changed();
+
+    // Shows one camera by itself.
+    function open-camera(row: int) {
+        root.selected = row;
+        root.view = 0;
+        root.camera-selected();
+    }
+    function show-page(page: int) {
+        root.page = max(0, min(root.page-count - 1, page));
+        root.layout-changed();
+    }
 
     title: "RTSP Cam";
     icon: @image-url("../assets/icon.png");
-    preferred-width: 980px;
-    preferred-height: 600px;
-    min-width: 800px;
-    min-height: 520px;
+    background: Ui.bg;
+    default-font-family: "Inter";
+    default-font-size: 13px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    min-width: 940px;
+    min-height: 560px;
 
     // Until this first changes, the style follows the OS by itself. `unknown` follows it again.
     changed theme => {
         Palette.color-scheme = root.theme == Theme.light ? ColorScheme.light : root.theme == Theme.dark ? ColorScheme.dark : ColorScheme.unknown;
     }
+    changed dark => {
+        Ui.dark = root.dark;
+    }
+    init => {
+        Ui.dark = root.dark;
+    }
 
-    MenuBar {
-        Menu {
-            title: "File";
-            MenuItem {
-                title: "Find cameras...";
-                enabled: !root.modal;
-                activated => {
-                    root.find-cameras();
+    VerticalLayout {
+        // ----- header -----
+        Rectangle {
+            height: 57px;
+            background: Ui.surface;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 10px;
+                padding-bottom: 11px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 28px;
+                            height: 28px;
+                            source: @image-url("../assets/icon.svg");
+                            accessible-role: none;
+                        }
+                    }
+
+                    Text {
+                        text: "RTSP Cam";
+                        color: Ui.text-strong;
+                        font-size: 15px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 8px;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Segments {
+                            pad: 4px;
+                            Segment {
+                                text: "Cameras";
+                                pad: 16px;
+                                on: root.tab == 0;
+                                clicked => {
+                                    root.tab = 0;
+                                    root.layout-changed();
+                                }
+                            }
+
+                            Segment {
+                                text: "Discord";
+                                pad: 16px;
+                                on: root.tab == 1;
+                                clicked => {
+                                    root.tab = 1;
+                                    root.layout-changed();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Ui.dot(root.any-live ? CamState.live : CamState.off);
+                        }
+                    }
+
+                    Mono {
+                        text: root.live-text;
+                        color: Ui.muted;
+                        font-size: 12px;
+                    }
+
+                    Rectangle {
+                        width: 8px;
+                    }
+
+                    ToolButton {
+                        size: 36px;
+                        icon-size: 16px;
+                        icon: root.dark ? @image-url("icons/sun.svg") : @image-url("icons/moon.svg");
+                        label: root.dark ? "Switch to light mode" : "Switch to dark mode";
+                        clicked => {
+                            root.toggle-theme();
+                        }
+                    }
+
+                    ToolButton {
+                        size: 36px;
+                        icon-size: 16px;
+                        icon: @image-url("icons/settings.svg");
+                        label: "Settings";
+                        clicked => {
+                            root.open-settings();
+                        }
+                    }
+
+                    // What the menu bar used to hold.
+                    more := ContextMenuArea {
+                        width: 36px;
+                        Menu {
+                            MenuItem {
+                                title: "Import streams...";
+                                activated => {
+                                    root.import-streams();
+                                }
+                            }
+
+                            MenuItem {
+                                title: "Export streams...";
+                                activated => {
+                                    root.export-streams();
+                                }
+                            }
+
+                            MenuSeparator { }
+
+                            MenuItem {
+                                title: "Open logs folder";
+                                activated => {
+                                    root.open-logs();
+                                }
+                            }
+
+                            MenuItem {
+                                title: "About";
+                                activated => {
+                                    root.about();
+                                }
+                            }
+
+                            MenuSeparator { }
+
+                            MenuItem {
+                                title: "Quit";
+                                activated => {
+                                    root.quit();
+                                }
+                            }
+                        }
+
+                        ToolButton {
+                            size: 36px;
+                            icon-size: 16px;
+                            icon: @image-url("icons/more.svg");
+                            label: "More";
+                            clicked => {
+                                more.show({ x: 0, y: self.height + 4px });
+                            }
+                        }
+                    }
                 }
             }
 
-            MenuItem {
-                title: "Import streams...";
-                enabled: !root.modal;
-                activated => {
-                    root.import-streams();
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Ui.border;
+            }
+        }
+
+        // ----- cameras -----
+        if root.tab == 0: HorizontalLayout {
+            vertical-stretch: 1;
+            // The rail.
+            Rectangle {
+                width: 280px;
+                background: Ui.surface;
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Ui.border;
+                }
+
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 16px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        spacing: 8px;
+                        Caption {
+                            text: "CAMERAS";
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: count.preferred-width + 12px;
+                                height: 18px;
+                                border-radius: 6px;
+                                background: Ui.seg-bg;
+                                count := Mono {
+                                    text: root.cameras.length;
+                                    color: Ui.muted;
+                                    font-size: 11px;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        ToolButton {
+                            size: 30px;
+                            pad: 10px;
+                            font-size: 12px;
+                            icon: @image-url("icons/search.svg");
+                            text: "Find";
+                            label: "Find cameras on the network";
+                            clicked => {
+                                root.find-cameras();
+                            }
+                        }
+
+                        ToolButton {
+                            size: 30px;
+                            pad: 10px;
+                            font-size: 12px;
+                            kind: ButtonKind.primary;
+                            icon: @image-url("icons/plus.svg");
+                            text: "Add";
+                            label: "Add a camera";
+                            clicked => {
+                                root.add-stream();
+                            }
+                        }
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        content-height: root.cameras.length * 56px;
+                        for camera[i] in root.cameras: RailRow {
+                            y: i * 56px;
+                            width: parent.content-width;
+                            camera: camera;
+                            selected: i == root.selected;
+                            clicked => {
+                                root.open-camera(i);
+                            }
+                            double-clicked => {
+                                root.edit-stream();
+                            }
+                        }
+                    }
                 }
             }
 
-            MenuItem {
-                title: "Export streams...";
-                enabled: !root.modal;
-                activated => {
-                    root.export-streams();
+            // The main area.
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 16px;
+                padding-bottom: 20px;
+                spacing: 14px;
+
+                // The toolbar.
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: views.width + 2px;
+                            height: views.height + 2px;
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: Ui.border-strong;
+                            views := Segments {
+                                x: 1px;
+                                y: 1px;
+                                Segment {
+                                    icon: @image-url("icons/single.svg");
+                                    text: "Single";
+                                    accent: true;
+                                    on: root.view == 0;
+                                    clicked => {
+                                        root.view = 0;
+                                        root.layout-changed();
+                                    }
+                                }
+
+                                Segment {
+                                    icon: @image-url("icons/grid.svg");
+                                    text: "Grid";
+                                    accent: true;
+                                    on: root.view == 1;
+                                    clicked => {
+                                        root.view = 1;
+                                        root.layout-changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.view == 0 && root.has-selection: HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        Text {
+                            text: root.selected-name;
+                            color: Ui.text-strong;
+                            font-size: 18px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 0;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                state: root.selected-state;
+                                text: root.selected-chip;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolButton {
+                                icon: @image-url("icons/edit.svg");
+                                text: "Edit";
+                                clicked => {
+                                    root.edit-stream();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolButton {
+                                icon: root.toggle-text == "Start" ? @image-url("icons/play.svg") : @image-url("icons/stop.svg");
+                                text: root.toggle-text;
+                                clicked => {
+                                    root.toggle-stream();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolButton {
+                                kind: ButtonKind.danger;
+                                icon: @image-url("icons/trash.svg");
+                                label: "Remove camera";
+                                clicked => {
+                                    root.remove-stream();
+                                }
+                            }
+                        }
+                    }
+                    if root.view == 0 && !root.has-selection: Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    if root.view == 1: HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "Showing";
+                                color: Ui.muted;
+                                vertical-alignment: center;
+                            }
+
+                            Mono {
+                                text: root.range-text;
+                                font-size: 13px;
+                            }
+
+                            Text {
+                                text: "of " + root.cameras.length;
+                                color: Ui.muted;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Text {
+                            text: "Per page";
+                            color: Ui.muted;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            PerPagePicker {
+                                value: root.per-page;
+                                picked(n) => {
+                                    root.per-page = n;
+                                    root.page = 0;
+                                    root.layout-changed();
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 4px;
+                            VerticalLayout {
+                                alignment: center;
+                                ToolButton {
+                                    icon: @image-url("icons/chevron-left.svg");
+                                    label: "Previous page";
+                                    enabled: root.page > 0;
+                                    clicked => {
+                                        root.show-page(root.page - 1);
+                                    }
+                                }
+                            }
+
+                            for p in root.page-count: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: max(34px, number.preferred-width + 16px);
+                                    height: 34px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: p == root.page ? Ui.accent : Ui.border-strong;
+                                    background: p == root.page ? Ui.accent : number-touch.has-hover ? Ui.raised-hover : Ui.raised;
+                                    accessible-role: button;
+                                    accessible-label: "Page " + (p + 1);
+                                    accessible-action-default => {
+                                        root.show-page(p);
+                                    }
+                                    number-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.show-page(p);
+                                        }
+                                    }
+
+                                    number := Text {
+                                        text: p + 1;
+                                        color: p == root.page ? Ui.on-accent : Ui.text-2;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                ToolButton {
+                                    icon: @image-url("icons/chevron-right.svg");
+                                    label: "Next page";
+                                    enabled: root.page < root.page-count - 1;
+                                    clicked => {
+                                        root.show-page(root.page + 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            }
 
-            MenuSeparator { }
+                // Nothing to show yet.
+                if root.cameras.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Icon {
+                                source: @image-url("icons/camera.svg");
+                                size: 40px;
+                                colorize: Ui.ghost;
+                            }
+                        }
 
-            MenuItem {
-                title: "Settings...";
-                enabled: !root.modal;
-                activated => {
-                    root.open-settings();
+                        Text {
+                            text: "No cameras yet";
+                            color: Ui.text-strong;
+                            font-size: 16px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: "Add a camera by its address, or find the ones on your network.";
+                            color: Ui.muted;
+                            horizontal-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            ToolButton {
+                                icon: @image-url("icons/search.svg");
+                                text: "Find cameras";
+                                clicked => {
+                                    root.find-cameras();
+                                }
+                            }
+
+                            ToolButton {
+                                kind: ButtonKind.primary;
+                                icon: @image-url("icons/plus.svg");
+                                text: "Add camera";
+                                clicked => {
+                                    root.add-stream();
+                                }
+                            }
+                        }
+                    }
                 }
-            }
 
-            MenuSeparator { }
+                // One camera: the picture, and what is known about it.
+                if root.view == 0 && root.cameras.length > 0: HorizontalLayout {
+                    vertical-stretch: 1;
+                    spacing: 16px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 320px;
+                        // As wide as there is room for, and 16:9 unless that is too tall.
+                        Rectangle {
+                            y: 0;
+                            width: parent.width;
+                            height: min(parent.height, parent.width * 9 / 16);
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Ui.border;
+                            background: Ui.preview-bg;
+                            clip: true;
+                            Image {
+                                width: parent.width;
+                                height: parent.height;
+                                source: root.preview-image;
+                                image-fit: contain;
+                            }
 
-            MenuItem {
-                title: "Quit";
-                activated => {
-                    root.quit();
+                            if root.preview-message != "": VerticalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                padding: 24px;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        source: @image-url("icons/camera.svg");
+                                        size: 40px;
+                                        colorize: Ui.faint;
+                                    }
+                                }
+
+                                Text {
+                                    text: root.preview-message;
+                                    color: Ui.faint;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                x: 12px;
+                                y: parent.height - self.height - 12px;
+                                width: min(parent.width - 24px, address.preferred-width + 16px);
+                                height: 24px;
+                                border-radius: 6px;
+                                background: #000000b3;
+                                address := Mono {
+                                    x: 8px;
+                                    width: parent.width - 16px;
+                                    text: root.selected-address;
+                                    color: #e6e8eb;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        width: grid.cards-width;
+                        alignment: start;
+                        spacing: 10px;
+                        Card {
+                            title: "VIRTUAL CAMERA";
+                            Text {
+                                text: root.vcam-title;
+                                color: Ui.text;
+                                font-size: 14px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+
+                            Mono {
+                                text: root.vcam-detail;
+                                color: Ui.text-2;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+
+                            if root.vcam-note != "": Text {
+                                text: root.vcam-note;
+                                color: Ui.faint;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        Card {
+                            title: "SOURCE";
+                            Mono {
+                                text: root.source-title;
+                                color: Ui.text;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+
+                            if root.source-detail != "": Text {
+                                text: root.source-detail;
+                                color: Ui.faint;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            if root.source-note != "": Text {
+                                text: root.source-note;
+                                color: Ui.faint;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        Card {
+                            title: "LATENCY";
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                Mono {
+                                    text: root.latency-value;
+                                    color: Ui.accent-ink;
+                                    font-size: 30px;
+                                    font-weight: 500;
+                                }
+
+                                Text {
+                                    text: "arrival to picture";
+                                    color: Ui.muted;
+                                    vertical-alignment: bottom;
+                                    height: 32px;
+                                }
+                            }
+
+                            if root.latency-stats.length > 0: Rectangle {
+                                height: 6px;
+                            }
+                            for row in (root.latency-stats.length + 1) / 2: HorizontalLayout {
+                                padding-top: row == 0 ? 0px : 4px;
+                                spacing: 8px;
+                                for column in 2: VerticalLayout {
+                                    property <Stat> stat: root.latency-stats[row * 2 + column];
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    preferred-width: 0px;
+                                    spacing: 1px;
+                                    Text {
+                                        text: stat.label;
+                                        color: Ui.faint;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+
+                                    Mono {
+                                        text: stat.value;
+                                        font-size: 13px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // The grid: one page of cameras, each as large as fits.
+                if root.view == 1 && root.cameras.length > 0: grid-area := Rectangle {
+                    vertical-stretch: 1;
+                    for tile[i] in root.tiles: Tile {
+                        x: grid.left + mod(i, grid.columns) * (grid.tile-width + grid.gap);
+                        y: floor(i / grid.columns) * (grid.tile-height + grid.gap);
+                        width: grid.tile-width;
+                        height: grid.tile-height;
+                        tile: tile;
+                        picture: root.tile-images[i];
+                        selected: tile.camera == root.selected;
+                        clicked => {
+                            root.open-camera(tile.camera);
+                        }
+                    }
+                    // The last page's empty places.
+                    for n in root.page-count > 1 ? max(0, root.per-page - root.tiles.length) : 0: Rectangle {
+                        property <int> i: root.tiles.length + n;
+                        x: grid.left + mod(i, grid.columns) * (grid.tile-width + grid.gap);
+                        y: floor(i / grid.columns) * (grid.tile-height + grid.gap);
+                        width: grid.tile-width;
+                        height: grid.tile-height;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Ui.border;
+                    }
                 }
             }
         }
 
-        Menu {
-            title: "Help";
-            MenuItem {
-                title: "Open logs folder";
-                activated => {
-                    root.open-logs();
-                }
+        if root.tab == 1: Rectangle {
+            vertical-stretch: 1;
+            background: Palette.background;
+            VerticalLayout {
+                padding: 10px;
+                DiscordPage { }
+            }
+        }
+
+        // ----- status bar -----
+        Rectangle {
+            height: 31px;
+            background: Ui.surface;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Ui.border;
             }
 
-            MenuItem {
-                title: "About";
-                enabled: !root.modal;
-                activated => {
-                    root.about();
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 16px;
+                Text {
+                    text: root.status-cameras;
+                    color: Ui.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 12px;
+                        background: Ui.border-strong;
+                    }
+                }
+
+                Text {
+                    text: root.status-errors;
+                    color: Ui.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                Mono {
+                    text: root.version;
+                    color: Ui.muted;
+                    font-size: 12px;
                 }
             }
         }
     }
 
-    VerticalLayout {
-        TabWidget {
-            current-index <=> root.tab;
-            Tab {
-                title: "Cameras";
-        VerticalLayout {
-            padding: 10px;
-            spacing: 10px;
-            HorizontalLayout {
-                spacing: 6px;
-                Button {
-                    text: "Add stream";
-                    min-width: 106px;
-                    clicked => {
-                        root.add-stream();
-                    }
-                }
-
-                Button {
-                    text: "Find cameras";
-                    min-width: 106px;
-                    clicked => {
-                        root.find-cameras();
-                    }
-                }
-
-                Button {
-                    text: "Edit";
-                    min-width: 106px;
-                    enabled: root.has-selection;
-                    clicked => {
-                        root.edit-stream();
-                    }
-                }
-
-                Button {
-                    text: "Remove";
-                    min-width: 106px;
-                    enabled: root.has-selection;
-                    clicked => {
-                        root.remove-stream();
-                    }
-                }
-
-                Button {
-                    text: root.toggle-text;
-                    min-width: 106px;
-                    enabled: root.has-selection;
-                    clicked => {
-                        root.toggle-stream();
-                    }
-                }
-
-                Button {
-                    text: "Settings";
-                    min-width: 106px;
-                    clicked => {
-                        root.open-settings();
-                    }
-                }
-
-                Rectangle {
-                    horizontal-stretch: 1;
-                }
-
-                Button {
-                    text: root.dark ? "Light mode" : "Dark mode";
-                    min-width: 106px;
-                    clicked => {
-                        root.toggle-theme();
-                    }
-                }
-            }
-
-            StandardTableView {
-                min-height: 140px;
-                vertical-stretch: 1;
-                columns: [
-                    { title: "Name", width: 190px },
-                    { title: "Address", width: 250px },
-                    { title: "Status", width: 360px },
-                    { title: "Enabled", width: 90px },
-                ];
-                rows: root.rows;
-                current-row <=> root.current-row;
-                current-row-changed(row) => {
-                    root.row-selected(row);
-                }
-                row-pointer-event(row, event, position) => {
-                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                        root.row-pressed(row);
-                    }
-                }
-            }
-
-            HorizontalLayout {
-                spacing: 14px;
-                vertical-stretch: 1;
-                min-height: 270px;
-                preview-box := Rectangle {
-                    min-width: 480px;
-                    horizontal-stretch: 1;
-                    background: #181818;
-                    Image {
-                        width: parent.width;
-                        height: parent.height;
-                        source: root.preview-image;
-                        image-fit: contain;
-                    }
-
-                    Text {
-                        width: parent.width - 24px;
-                        text: root.preview-message;
-                        color: #d8d8d8;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // A fixed width, so the live stats changing don't resize the preview. 280px still
-                // leaves the preview its minimum width at the window's minimum width.
-                Label {
-                    width: 280px;
-                    text: root.info;
-                    wrap: word-wrap;
-                    vertical-alignment: top;
-                }
-            }
-        }
-            }
-
-            Tab {
-                title: "Discord";
-                DiscordPage { }
-            }
-        }
-
-        Rectangle {
-            height: 26px;
-            background: Palette.alternate-background;
-            border-width: 0px;
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 10px;
-                Label {
-                    text: root.status-cameras;
-                    horizontal-stretch: 3;
-                }
-
-                Rectangle {
-                    width: 1px;
-                    background: Palette.border;
-                }
-
-                Label {
-                    text: root.status-errors;
-                    horizontal-stretch: 1;
-                }
-            }
-        }
+    // The sizes of the pictures: the grid's tiles (16:9, as large as fits the main area) and the
+    // single camera's picture. Kept here, outside the views' `if`s, so the Rust side can read
+    // them whichever view is showing.
+    grid := Rectangle {
+        property <length> gap: 10px;
+        property <length> cards-width: 290px;
+        // The picture beside the cards: as wide as there is room for, and 16:9 unless that is
+        // too tall.
+        property <length> preview-width: max(320px, self.area-width - 16px - self.cards-width);
+        property <length> preview-height: min(self.area-height, self.preview-width * 9 / 16);
+        property <int> columns: root.per-page == 4 ? 2 : root.per-page == 9 ? 3 : 4;
+        property <int> rows: root.per-page == 4 ? 2 : root.per-page == 16 ? 4 : 3;
+        // The main area: the window without the header, the status bar, the rail, the toolbar
+        // and the padding.
+        property <length> area-width: root.width - 280px - 40px;
+        property <length> area-height: root.height - 57px - 31px - 16px - 40px - 14px - 20px;
+        property <length> tile-width: max(32px, min((self.area-width - (self.columns - 1) * self.gap) / self.columns, (self.area-height - (self.rows - 1) * self.gap) / self.rows * 16 / 9));
+        property <length> tile-height: self.tile-width * 9 / 16;
+        // Centred when the height is what limits the tiles.
+        property <length> left: max(0px, (self.area-width - self.columns * self.tile-width - (self.columns - 1) * self.gap) / 2);
+        visible: false;
+        width: 0px;
+        height: 0px;
     }
 
     if StreamDialog.open: StreamSheet { }

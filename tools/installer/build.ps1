@@ -42,6 +42,10 @@ if (-not $SkipBuild) {
     finally { Pop-Location }
 }
 
+# The installer's shortcuts and "Apps & features" show the exe's own icon: don't package an
+# exe without one.
+& (Join-Path $root 'tools\ci\check-icon.ps1') (Join-Path $bin 'rtspcam.exe')
+
 function Invoke-Sign([string]$file) {
     if (-not $SignCommand) { return }
     Invoke-Expression ('& ' + $SignCommand.Replace('$f', '"' + $file + '"'))

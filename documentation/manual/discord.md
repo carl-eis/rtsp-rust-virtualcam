@@ -106,7 +106,7 @@ It needs a new invite to come back.
 | *The sound could not be sent* | The voice connection couldn't play the sound; the bot joins again by itself. If it keeps happening, report it with the log. |
 | *Could not ask to speak on the stage* | Give the bot's role *Request to Speak* (or *Mute Members*) on the stage, or have a moderator invite it. |
 
-The log (**Help > Open logs folder**) has the details. The token never appears in it.
+The log (**Open logs folder** in the **...** menu) has the details. The token never appears in it.
 
 ## 7. Notes
 
