@@ -710,7 +710,11 @@ async fn reconcile(shared: &Arc<Shared>, config: &Config) {
             .unwrap_or_else(PoisonError::into_inner);
         let ids: Vec<Uuid> = cameras
             .iter()
-            .filter(|(id, cam)| !wanted.iter().any(|s| s.id == **id && **s == cam.config))
+            .filter(|(id, cam)| {
+                !wanted
+                    .iter()
+                    .any(|s| s.id == **id && s.same_camera(&cam.config))
+            })
             .map(|(id, _)| *id)
             .collect();
         ids.iter().filter_map(|id| cameras.remove(id)).collect()

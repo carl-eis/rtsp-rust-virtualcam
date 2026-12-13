@@ -1,7 +1,7 @@
 // The dialogs. Each has a global with its state and callbacks (filled in and handled by the
 // Rust code in src/ui/), and a sheet that draws it. Validation lives in rtspcam-engine, not here.
 
-import { Button, CheckBox, ComboBox, LineEdit, StandardTableView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, Slider, SpinBox, StandardTableView } from "std-widgets.slint";
 import { ErrorText, Label, Row, Sheet } from "common.slint";
 
 // ----- Add / Edit stream -----
@@ -29,6 +29,9 @@ export global StreamDialog {
     in-out property <int> fit;
     in-out property <bool> on-demand;
     in-out property <bool> enabled;
+    // Watched by the Motion view, and how small a change counts as motion (1 to 100).
+    in-out property <bool> motion;
+    in-out property <float> sensitivity: 50;
     in property <string> error;
     in property <bool> ok-enabled;
     in property <bool> testing;
@@ -241,6 +244,38 @@ export component StreamSheet inherits Sheet {
                     toggled => {
                         StreamDialog.changed();
                     }
+                }
+            }
+
+            Row {
+                label: "";
+                CheckBox {
+                    text: "Use in Motion mode";
+                    checked <=> StreamDialog.motion;
+                    toggled => {
+                        StreamDialog.changed();
+                    }
+                }
+            }
+
+            Row {
+                label: "Sensitivity";
+                Slider {
+                    minimum: 1;
+                    maximum: 100;
+                    step: 1;
+                    enabled: StreamDialog.motion;
+                    value <=> StreamDialog.sensitivity;
+                    horizontal-stretch: 1;
+                    changed => {
+                        StreamDialog.changed();
+                    }
+                }
+
+                Label {
+                    text: StreamDialog.sensitivity < 34 ? "Low" : StreamDialog.sensitivity < 67 ? "Medium" : "High";
+                    width: 60px;
+                    opacity: StreamDialog.motion ? 1 : 0.5;
                 }
             }
 
@@ -585,6 +620,10 @@ export global SettingsDialog {
     in property <bool> hardware-available;
     // The device ("NVIDIA GeForce RTX 3060 (H.264, H.265)"), why there is none, or "Checking…".
     in property <string> hardware-text;
+    // Motion mode: seconds to wait after the camera on show stops moving, and the least time
+    // on a camera.
+    in-out property <int> motion-hold: 10;
+    in-out property <int> motion-min: 3;
     callback ok();
     callback cancel();
 }
@@ -638,6 +677,42 @@ export component SettingsSheet inherits Sheet {
             font-size: 12px;
             // Greyed while the box is off or can't be used.
             opacity: SettingsDialog.hardware-available && SettingsDialog.hardware-decoding ? 0.8 : 0.5;
+        }
+    }
+
+    Rectangle {
+        height: 4px;
+    }
+
+    Label {
+        text: "Motion mode";
+        font-weight: 600;
+    }
+
+    Row {
+        label: "Hold (seconds)";
+        label-width: 170px;
+        SpinBox {
+            minimum: 0;
+            maximum: 600;
+            value <=> SettingsDialog.motion-hold;
+        }
+    }
+
+    Label {
+        text: "How long to stay on a camera after its motion stops, before another camera's motion takes over.";
+        wrap: word-wrap;
+        font-size: 12px;
+        opacity: 0.7;
+    }
+
+    Row {
+        label: "Minimum time (seconds)";
+        label-width: 170px;
+        SpinBox {
+            minimum: 0;
+            maximum: 600;
+            value <=> SettingsDialog.motion-min;
         }
     }
 

@@ -13,6 +13,7 @@ mod discord_tab;
 mod discover_dialog;
 mod files;
 mod message;
+mod motion;
 mod picture_dialog;
 mod preview;
 mod settings_dialog;

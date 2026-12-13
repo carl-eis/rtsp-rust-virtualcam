@@ -28,8 +28,8 @@ pub mod profile;
 pub mod secret;
 
 pub use config::{
-    AppSettings, Config, FitMode, LogLevel, OutputFormat, Picture, Protocol, StreamConfig, Theme,
-    Transport,
+    AppSettings, Config, FitMode, LogLevel, MotionSettings, MotionWatch, OutputFormat, Picture,
+    Protocol, StreamConfig, Theme, Transport,
 };
 pub use error::{ConfigError, SecretError};
 pub use secret::{Secret, SecretStore};

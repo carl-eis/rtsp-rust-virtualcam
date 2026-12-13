@@ -32,6 +32,9 @@ Section numbers (§) refer to the headings inside each document.
   "control room" look (with a light one), a camera rail, a single view with cards and a grid of
   4 to 16 live cameras a page; the exe now has its icon embedded. Checked on Linux with test
   streams; not yet seen on Windows or macOS.
+- **Motion view and full screen** ([24](24-progress-motion-mode.md), 2026-12-13): a third
+  view that switches to the watched camera that moves (motion found in the app by comparing
+  pictures), and full screen for every view.
 - **Discord Tab** (`feat/audio-tab`, [19](19-discord-tab-plan.md)): a Discord voice bot in a
   second tab. Phases D0–D4 ([20](20-progress-discord-tab.md)) and D5, D6, D8
   ([21](21-progress-discord-tab-d5-d8.md)) are built, 2026-10-12: send a device's sound, hear
@@ -68,6 +71,7 @@ Section numbers (§) refer to the headings inside each document.
 | 21 | [21-progress-discord-tab-d5-d8.md](21-progress-discord-tab-d5-d8.md) | Progress | Discord Tab phases D5, D6, D8 of 19 | **Current** checks against Discord, the missing PCM codec (nothing was sent), hearing the channel (mix, decode only while listening), per-server auto-join and follow, stage speaker requests, leave server, packaging checks |
 | 22 | [22-progress-issues-20-21.md](22-progress-issues-20-21.md) | Progress | Issues #20, #21 (17 §3.1, §3.3) | **Current** drift in `StreamStats`, latency cap (skip, then resync at a key frame), `MEError` when a sample can't be sent |
 | 23 | [23-progress-ui-redesign.md](23-progress-ui-redesign.md) | Progress | Main window redesign, grid view, app icon | **Current** look of the main window (`theme.slint`), the camera rail, single and grid views, one preview worker for many streams, the icon embedded in the exe and its CI check |
+| 24 | [24-progress-motion-mode.md](24-progress-motion-mode.md) | Progress | Motion view, full screen | **Current** Motion view: per-camera watch and sensitivity, detection in the preview worker, switching rules, the settings; full screen in every view |
 
 ### Which documents are current
 
