@@ -2,7 +2,9 @@
 //! as `config.json`, without any window code so it can be tested.
 
 use rtspcam_core::config::{BrandTemplate, Field, Problem, StreamConfig, parse_stream_url};
-use rtspcam_core::{Config, FitMode, OutputFormat, Picture, Protocol, Secret, Transport};
+use rtspcam_core::{
+    Config, FitMode, MotionWatch, OutputFormat, Picture, Protocol, Secret, Transport,
+};
 
 /// Resolutions offered in the form, as combo box entries (same order as
 /// [`OutputFormat::RESOLUTIONS`], then "Source": the camera's own size, at [`SOURCE_RESOLUTION`]).
@@ -50,6 +52,9 @@ pub struct StreamForm {
     pub picture: Picture,
     pub on_demand: bool,
     pub enabled: bool,
+    /// Watched by the window's Motion view, and how sensitive (1 to 100).
+    pub motion: bool,
+    pub sensitivity: u8,
 }
 
 /// A new stream for an address a camera reported over ONVIF. The name is made unique among
@@ -158,6 +163,8 @@ impl StreamForm {
             picture: s.picture,
             on_demand: s.on_demand,
             enabled: s.enabled,
+            motion: s.motion.watch,
+            sensitivity: s.motion.sensitivity,
         }
     }
 
@@ -231,6 +238,10 @@ impl StreamForm {
         s.picture = self.picture;
         s.on_demand = self.on_demand;
         s.enabled = self.enabled;
+        s.motion = MotionWatch {
+            watch: self.motion,
+            sensitivity: self.sensitivity.clamp(1, MotionWatch::MAX_SENSITIVITY),
+        };
 
         let port_ok = match self.port.trim().parse::<u16>() {
             Ok(p) if p > 0 => {
@@ -310,6 +321,10 @@ mod tests {
         s.output.fps = 15;
         s.fit_mode = FitMode::Crop;
         s.on_demand = false;
+        s.motion = MotionWatch {
+            watch: true,
+            sensitivity: 70,
+        };
         let back = StreamForm::from_stream(&s).to_stream(&s, &[]).unwrap();
         assert_eq!(back, s);
     }

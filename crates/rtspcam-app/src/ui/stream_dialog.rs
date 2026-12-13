@@ -90,6 +90,8 @@ pub(crate) fn open(
     d.set_fit(form.fit as i32);
     d.set_on_demand(form.on_demand);
     d.set_enabled(form.enabled);
+    d.set_motion(form.motion);
+    d.set_sensitivity(f32::from(form.sensitivity));
     d.set_show_password(false);
     d.set_error(SharedString::default());
     d.set_testing(false);
@@ -140,6 +142,8 @@ fn form(app: &App) -> Option<StreamForm> {
         picture,
         on_demand: d.get_on_demand(),
         enabled: d.get_enabled(),
+        motion: d.get_motion(),
+        sensitivity: d.get_sensitivity().round().clamp(1.0, 100.0) as u8,
     })
 }
 

@@ -65,6 +65,15 @@ of checks that still need a person.
 - **Single and grid views:** look at one camera with its details, or at a grid of 4, 9, 12 or
   16 live cameras a page; click a camera in the grid to open it. On-demand cameras on the
   open page connect while the grid is showing.
+- **Motion view:** shows one camera and switches to another when the app sees motion in it.
+  Tick **Use in Motion mode** (and set its sensitivity) on the cameras to watch; only those
+  connect while the view is open. It stays on a moving camera, then holds for a while after
+  the motion stops (10 s; **Settings** has the hold and the least time on a camera). With no
+  motion it stays on the last camera and says when it last moved. Detection compares the
+  pictures in the app, so it works with any camera. The virtual cameras don't follow it.
+- **Full screen:** the button on the picture (or in the grid's toolbar) fills the screen with
+  the camera, the Motion view or the grid. Escape, F11 or a double click leaves; moving the
+  mouse shows the name for a few seconds.
 - **ONVIF discovery:** **Find** scans the network and reads each camera's streams.
 - **Picture options** (**Picture...** in the stream dialog): rotate, flip, crop, show the name or
   the time, and choose what apps see when the stream drops (a "no signal" picture or the last

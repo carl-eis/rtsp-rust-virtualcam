@@ -24,6 +24,8 @@ export struct CameraItem {
     state: CamState,
     // LIVE, IDLE, OFF, ERROR, ...
     chip: string,
+    // The Motion view sees it moving.
+    moving: bool,
 }
 
 // A camera on the open page of the grid.
@@ -40,6 +42,24 @@ export struct TileItem {
 export struct Stat {
     label: string,
     value: string,
+}
+
+// "MOTION", on a camera that is moving.
+component MotionTag inherits Rectangle {
+    width: label.preferred-width + 14px;
+    height: 20px;
+    border-radius: 5px;
+    background: Ui.accent;
+    label := Text {
+        text: "MOTION";
+        font-family: Ui.mono;
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.6px;
+        color: Ui.on-accent;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
 }
 
 // A row of the camera rail.
@@ -112,6 +132,10 @@ component RailRow inherits Rectangle {
             }
         }
 
+        if root.camera.moving: VerticalLayout {
+            alignment: center;
+            MotionTag { }
+        }
         VerticalLayout {
             alignment: center;
             Chip {
@@ -306,6 +330,210 @@ component PerPagePicker inherits Rectangle {
     }
 }
 
+// The small "full screen" button on a picture.
+component FullscreenButton inherits Rectangle {
+    in property <bool> exit;
+    out property <bool> has-hover: touch.has-hover;
+    callback clicked();
+
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: touch.has-hover ? #000000d9 : #00000099;
+    accessible-role: button;
+    accessible-label: root.exit ? "Leave full screen" : "Full screen";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Icon {
+        source: root.exit ? @image-url("icons/fullscreen-exit.svg") : @image-url("icons/fullscreen.svg");
+        size: 16px;
+        colorize: touch.has-hover || focus.has-focus ? #ffb224 : #f3f4f6;
+    }
+}
+
+// "Motion now" in the accent colour, or when the last motion was.
+component MotionBadge inherits Rectangle {
+    in property <bool> active;
+    in property <string> text;
+
+    width: row.preferred-width;
+    height: 26px;
+    border-radius: 6px;
+    background: root.active ? Ui.accent : #000000b3;
+    row := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.active ? Ui.on-accent : #9aa1ab;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-family: Ui.mono;
+            font-size: 11px;
+            font-weight: 500;
+            color: root.active ? Ui.on-accent : #e6e8eb;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The cameras filling the screen: the picture (or the grid's tiles, as children), a bar with
+// the name that shows while the mouse moves, Escape or a double click to leave.
+component FullscreenLayer inherits Rectangle {
+    in property <int> view;
+    in property <string> title;
+    in property <CamState> state;
+    in property <string> chip;
+    in property <image> picture;
+    in property <string> message;
+    in property <bool> motion-active;
+    // Empty outside the Motion view.
+    in property <string> motion-text;
+    callback exit();
+
+    // Half-seconds since the mouse last moved; the bar and the pointer hide after 3 s.
+    property <int> idle: 0;
+    property <bool> bar: self.idle < 6 || exit-button.has-hover;
+
+    background: #000000;
+
+    keys := FocusScope {
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape || event.text == Key.F11) {
+                root.exit();
+                return accept;
+            }
+            root.idle = 0;
+            reject
+        }
+    }
+
+    Timer {
+        interval: 500ms;
+        running: root.idle < 6;
+        triggered => {
+            root.idle += 1;
+        }
+    }
+
+    if root.view != 1: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.picture;
+        image-fit: contain;
+    }
+    if root.view != 1 && root.message != "": Text {
+        text: root.message;
+        color: #9aa1ab;
+        font-size: 16px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    @children
+
+    // Over the pictures: tiles don't open on a click here, a double click leaves.
+    TouchArea {
+        mouse-cursor: root.bar ? MouseCursor.default : MouseCursor.none;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.move || event.kind == PointerEventKind.down) {
+                root.idle = 0;
+            }
+        }
+        double-clicked => {
+            root.exit();
+        }
+    }
+
+    if root.motion-text != "": MotionBadge {
+        x: 16px;
+        y: parent.height - self.height - 16px;
+        active: root.motion-active;
+        text: root.motion-text;
+    }
+
+    Rectangle {
+        y: 0;
+        height: 64px;
+        opacity: root.bar ? 1 : 0;
+        animate opacity { duration: 200ms; }
+        background: @linear-gradient(180deg, #000000b3 0%, #00000000 100%);
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 16px;
+            padding-bottom: 16px;
+            spacing: 10px;
+            Text {
+                text: root.title;
+                color: #f3f4f6;
+                font-size: 16px;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 0;
+            }
+
+            if root.view != 1: VerticalLayout {
+                alignment: center;
+                Chip {
+                    state: root.state;
+                    text: root.chip;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            Text {
+                text: "Esc to leave";
+                color: #9aa1ab;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                exit-button := FullscreenButton {
+                    exit: true;
+                    clicked => {
+                        root.exit();
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     in property <Theme> theme;
     // Whether the OS is in dark mode, as winit last reported it. Only used once `theme` has
@@ -316,8 +544,10 @@ export component MainWindow inherits Window {
 
     // 0: Cameras, 1: Discord.
     in-out property <int> tab;
-    // 0: one camera, 1: the grid.
+    // 0: one camera, 1: the grid, 2: motion (one camera, switching to the one that moves).
     in-out property <int> view;
+    // The cameras fill the screen.
+    in-out property <bool> fullscreen;
     in property <string> version;
     // "3 of 14 cameras live", and whether any is.
     in property <string> live-text;
@@ -365,6 +595,16 @@ export component MainWindow inherits Window {
     out property <length> tile-width: grid.tile-width;
     out property <length> tile-height: grid.tile-height;
 
+    // ----- motion -----
+    // How many cameras the Motion view watches.
+    in property <int> motion-watched;
+    // The camera on show is moving.
+    in property <bool> motion-active;
+    // "Motion now", "Last motion 2 min ago", ...
+    in property <string> motion-text;
+    out property <length> motion-width: grid.motion-width;
+    out property <length> motion-height: grid.motion-height;
+
     // A dialog is open: the window behind it doesn't take input.
     out property <bool> modal: StreamDialog.open || DiscoverDialog.open || PictureDialog.open || SettingsDialog.open || MessageDialog.open;
 
@@ -385,11 +625,17 @@ export component MainWindow inherits Window {
     // The tab, the view, the page or the page size changed.
     callback layout-changed();
 
-    // Shows one camera by itself.
+    // Shows one camera by itself (in the Motion view: shows it until motion elsewhere).
     function open-camera(row: int) {
         root.selected = row;
-        root.view = 0;
+        if root.view == 1 {
+            root.view = 0;
+        }
         root.camera-selected();
+    }
+    function set-fullscreen(on: bool) {
+        root.fullscreen = on;
+        root.layout-changed();
     }
     function show-page(page: int) {
         root.page = max(0, min(root.page-count - 1, page));
@@ -405,6 +651,7 @@ export component MainWindow inherits Window {
     preferred-height: 800px;
     min-width: 940px;
     min-height: 560px;
+    full-screen: root.fullscreen;
 
     // Until this first changes, the style follows the OS by itself. `unknown` follows it again.
     changed theme => {
@@ -417,6 +664,8 @@ export component MainWindow inherits Window {
         Ui.dark = root.dark;
     }
 
+    Rectangle {
+    visible: !root.fullscreen;
     VerticalLayout {
         // ----- header -----
         Rectangle {
@@ -728,6 +977,17 @@ export component MainWindow inherits Window {
                                         root.layout-changed();
                                     }
                                 }
+
+                                Segment {
+                                    icon: @image-url("icons/motion.svg");
+                                    text: "Motion";
+                                    accent: true;
+                                    on: root.view == 2;
+                                    clicked => {
+                                        root.view = 2;
+                                        root.layout-changed();
+                                    }
+                                }
                             }
                         }
                     }
@@ -793,6 +1053,48 @@ export component MainWindow inherits Window {
                     }
                     if root.view == 0 && !root.has-selection: Rectangle {
                         horizontal-stretch: 1;
+                    }
+                    if root.view == 2: HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 10px;
+                        if root.has-selection: Text {
+                            text: root.selected-name;
+                            color: Ui.text-strong;
+                            font-size: 18px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 0;
+                        }
+                        if root.has-selection: VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                state: root.selected-state;
+                                text: root.selected-chip;
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Mono {
+                            text: root.motion-watched == 1 ? "Watching 1 camera" : "Watching " + root.motion-watched + " cameras";
+                            color: Ui.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolButton {
+                                icon: @image-url("icons/edit.svg");
+                                text: "Edit";
+                                enabled: root.has-selection;
+                                clicked => {
+                                    root.edit-stream();
+                                }
+                            }
+                        }
                     }
                     if root.view == 1: HorizontalLayout {
                         horizontal-stretch: 1;
@@ -894,6 +1196,17 @@ export component MainWindow inherits Window {
                                     clicked => {
                                         root.show-page(root.page + 1);
                                     }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ToolButton {
+                                icon: @image-url("icons/fullscreen.svg");
+                                label: "Full screen";
+                                clicked => {
+                                    root.set-fullscreen(true);
                                 }
                             }
                         }
@@ -1013,6 +1326,14 @@ export component MainWindow inherits Window {
                                     overflow: elide;
                                 }
                             }
+
+                            FullscreenButton {
+                                x: parent.width - self.width - 10px;
+                                y: parent.height - self.height - 10px;
+                                clicked => {
+                                    root.set-fullscreen(true);
+                                }
+                            }
                         }
                     }
 
@@ -1118,12 +1439,95 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // Motion: the camera on show, as large as fits.
+                if root.view == 2 && root.cameras.length > 0: Rectangle {
+                    vertical-stretch: 1;
+                    Rectangle {
+                        y: 0;
+                        width: grid.motion-width;
+                        height: grid.motion-height;
+                        border-radius: 12px;
+                        border-width: root.motion-active ? 2px : 1px;
+                        border-color: root.motion-active ? Ui.accent : Ui.border;
+                        background: Ui.preview-bg;
+                        clip: true;
+                        if root.motion-watched > 0: Image {
+                            width: parent.width;
+                            height: parent.height;
+                            source: root.preview-image;
+                            image-fit: contain;
+                        }
+                        if root.motion-watched > 0 && root.preview-message != "": VerticalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            padding: 24px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Icon {
+                                    source: @image-url("icons/camera.svg");
+                                    size: 40px;
+                                    colorize: Ui.faint;
+                                }
+                            }
+
+                            Text {
+                                text: root.preview-message;
+                                color: Ui.faint;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        if root.motion-watched == 0: VerticalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            padding: 24px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Icon {
+                                    source: @image-url("icons/motion.svg");
+                                    size: 40px;
+                                    colorize: Ui.faint;
+                                }
+                            }
+
+                            Text {
+                                text: "No camera is watched for motion yet";
+                                color: Ui.text-strong;
+                                font-size: 16px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "Edit a camera and tick \"Use in Motion mode\". Only the cameras you tick connect and are watched.";
+                                color: Ui.muted;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        if root.motion-watched > 0: MotionBadge {
+                            x: 12px;
+                            y: 12px;
+                            active: root.motion-active;
+                            text: root.motion-text;
+                        }
+                        if root.motion-watched > 0: FullscreenButton {
+                            x: parent.width - self.width - 10px;
+                            y: parent.height - self.height - 10px;
+                            clicked => {
+                                root.set-fullscreen(true);
+                            }
+                        }
+                    }
+                }
+
                 // The grid: one page of cameras, each as large as fits.
                 if root.view == 1 && root.cameras.length > 0: grid-area := Rectangle {
                     vertical-stretch: 1;
                     for tile[i] in root.tiles: Tile {
                         x: grid.left + mod(i, grid.columns) * (grid.tile-width + grid.gap);
-                        y: floor(i / grid.columns) * (grid.tile-height + grid.gap);
+                        y: grid.top + floor(i / grid.columns) * (grid.tile-height + grid.gap);
                         width: grid.tile-width;
                         height: grid.tile-height;
                         tile: tile;
@@ -1137,7 +1541,7 @@ export component MainWindow inherits Window {
                     for n in root.page-count > 1 ? max(0, root.per-page - root.tiles.length) : 0: Rectangle {
                         property <int> i: root.tiles.length + n;
                         x: grid.left + mod(i, grid.columns) * (grid.tile-width + grid.gap);
-                        y: floor(i / grid.columns) * (grid.tile-height + grid.gap);
+                        y: grid.top + floor(i / grid.columns) * (grid.tile-height + grid.gap);
                         width: grid.tile-width;
                         height: grid.tile-height;
                         border-radius: 10px;
@@ -1204,30 +1608,62 @@ export component MainWindow inherits Window {
             }
         }
     }
+    }
 
     // The sizes of the pictures: the grid's tiles (16:9, as large as fits the main area) and the
     // single camera's picture. Kept here, outside the views' `if`s, so the Rust side can read
     // them whichever view is showing.
     grid := Rectangle {
-        property <length> gap: 10px;
+        // Full screen: the cameras get the whole screen, the tiles almost touch.
+        property <bool> fs: root.fullscreen;
+        property <length> gap: self.fs ? 4px : 10px;
         property <length> cards-width: 290px;
         // The picture beside the cards: as wide as there is room for, and 16:9 unless that is
         // too tall.
-        property <length> preview-width: max(320px, self.area-width - 16px - self.cards-width);
-        property <length> preview-height: min(self.area-height, self.preview-width * 9 / 16);
+        property <length> preview-width: self.fs ? root.width : max(320px, self.area-width - 16px - self.cards-width);
+        property <length> preview-height: self.fs ? root.height : min(self.area-height, self.preview-width * 9 / 16);
+        // The Motion view's picture: the whole main area, 16:9 unless that is too tall.
+        property <length> motion-width: self.fs ? root.width : self.area-width;
+        property <length> motion-height: self.fs ? root.height : min(self.area-height, self.area-width * 9 / 16);
         property <int> columns: root.per-page == 4 ? 2 : root.per-page == 9 ? 3 : 4;
         property <int> rows: root.per-page == 4 ? 2 : root.per-page == 16 ? 4 : 3;
         // The main area: the window without the header, the status bar, the rail, the toolbar
         // and the padding.
-        property <length> area-width: root.width - 280px - 40px;
-        property <length> area-height: root.height - 57px - 31px - 16px - 40px - 14px - 20px;
+        property <length> area-width: self.fs ? root.width : root.width - 280px - 40px;
+        property <length> area-height: self.fs ? root.height : root.height - 57px - 31px - 16px - 40px - 14px - 20px;
         property <length> tile-width: max(32px, min((self.area-width - (self.columns - 1) * self.gap) / self.columns, (self.area-height - (self.rows - 1) * self.gap) / self.rows * 16 / 9));
         property <length> tile-height: self.tile-width * 9 / 16;
         // Centred when the height is what limits the tiles.
         property <length> left: max(0px, (self.area-width - self.columns * self.tile-width - (self.columns - 1) * self.gap) / 2);
+        // Full screen, also centred when the width is what limits them.
+        property <length> top: self.fs ? max(0px, (self.area-height - self.rows * self.tile-height - (self.rows - 1) * self.gap) / 2) : 0px;
         visible: false;
         width: 0px;
         height: 0px;
+    }
+
+    if root.fullscreen: FullscreenLayer {
+        view: root.view;
+        title: root.view == 1 ? "Cameras " + root.range-text + " of " + root.cameras.length : root.selected-name;
+        state: root.selected-state;
+        chip: root.selected-chip;
+        picture: root.preview-image;
+        message: root.view == 2 && root.motion-watched == 0 ? "No camera is watched for motion yet" : root.preview-message;
+        motion-active: root.motion-active;
+        motion-text: root.view == 2 && root.motion-watched > 0 ? root.motion-text : "";
+        exit => {
+            root.set-fullscreen(false);
+        }
+
+        for tile[i] in root.tiles: Tile {
+            visible: root.view == 1;
+            x: grid.left + mod(i, grid.columns) * (grid.tile-width + grid.gap);
+            y: grid.top + floor(i / grid.columns) * (grid.tile-height + grid.gap);
+            width: grid.tile-width;
+            height: grid.tile-height;
+            tile: tile;
+            picture: root.tile-images[i];
+        }
     }
 
     if StreamDialog.open: StreamSheet { }

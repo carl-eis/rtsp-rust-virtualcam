@@ -1,9 +1,10 @@
-//! The Settings dialog: minimize to tray, start at login, log level, theme, hardware decoding.
+//! The Settings dialog: minimize to tray, start at login, log level, theme, hardware decoding,
+//! and the Motion view's timing.
 
 use std::rc::Rc;
 use std::time::Duration;
 
-use rtspcam_core::{LogLevel, Theme};
+use rtspcam_core::{LogLevel, MotionSettings, Theme};
 use rtspcam_pipeline::decode::{self, HardwareDecoding};
 use slint::{ComponentHandle as _, ModelRc, SharedString, Timer, VecModel};
 
@@ -24,6 +25,11 @@ const THEMES: [(&str, Theme); 3] = [
     ("Light", Theme::Light),
     ("Dark", Theme::Dark),
 ];
+
+/// A number of seconds for a spin box.
+fn seconds(value: u32) -> i32 {
+    i32::try_from(value.min(MotionSettings::MAX_SECONDS)).unwrap_or(0)
+}
 
 /// Shows the dialog with the current settings.
 pub(crate) fn open(app: &Rc<App>) {
@@ -58,6 +64,8 @@ pub(crate) fn open(app: &Rc<App>) {
             .unwrap_or(0) as i32,
     );
     d.set_hardware_decoding(current.hardware_decoding);
+    d.set_motion_hold(seconds(current.motion.hold_seconds));
+    d.set_motion_min(seconds(current.motion.min_seconds));
     show_hardware(&ui.as_weak());
     d.set_open(true);
 }
@@ -117,6 +125,16 @@ fn apply(app: &Rc<App>) {
     if d.get_hardware_available() {
         settings.hardware_decoding = d.get_hardware_decoding();
     }
+
+    let read = |value: i32| {
+        u32::try_from(value)
+            .unwrap_or(0)
+            .min(MotionSettings::MAX_SECONDS)
+    };
+    settings.motion = MotionSettings {
+        hold_seconds: read(d.get_motion_hold()),
+        min_seconds: read(d.get_motion_min()),
+    };
 
     let autostart_failed = (settings.start_with_windows != current.start_with_windows)
         .then(|| app.autostart.set(settings.start_with_windows).err())

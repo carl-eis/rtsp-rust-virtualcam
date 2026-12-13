@@ -1,5 +1,5 @@
-//! The main window: the camera rail, one camera or a grid of them, the status bar, and the
-//! tray icon.
+//! The main window: the camera rail, one camera, a grid of them or the Motion view (one
+//! camera, switching to the one that moves), the status bar, and the tray icon.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -28,7 +28,8 @@ use super::core::Core;
 use super::generated::{
     AppTray, CamState, CameraItem, MainWindow, Stat, Theme as UiTheme, TileItem,
 };
-use super::preview::{Picture, PreviewFeed};
+use super::motion::{Switcher, last_motion_text};
+use super::preview::{Picture, PreviewFeed, Wanted};
 use super::{discover_dialog, files, message, picture_dialog, settings_dialog, stream_dialog};
 
 /// How the window starts.
@@ -56,8 +57,13 @@ const PER_PAGE_KEY: &str = "grid_per_page";
 const PAGE_SIZES: [i32; 4] = [4, 9, 12, 16];
 const DEFAULT_PAGE_SIZE: i32 = 9;
 
+/// The views of the Cameras tab.
+const SINGLE: i32 = 0;
+const GRID: i32 = 1;
+const MOTION: i32 = 2;
+
 /// What the window remembers between runs: the tab (0: Cameras, 1: Discord), the view
-/// (0: one camera, 1: the grid) and the grid's page size.
+/// ([`SINGLE`], [`GRID`] or [`MOTION`]) and the grid's page size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
     tab: i32,
@@ -83,6 +89,10 @@ pub(crate) struct App {
     preview: PreviewFeed,
     /// The streams whose picture is showing.
     pictures: RefCell<HashSet<Uuid>>,
+    /// Which camera the Motion view shows.
+    switcher: RefCell<Switcher>,
+    /// The view the window showed last, to notice the Motion view opening.
+    shown_view: Cell<i32>,
     tray: RefCell<Option<AppTray>>,
     told_about_discord: Cell<bool>,
     timers: RefCell<Vec<Timer>>,
@@ -152,6 +162,8 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
         tile_ids: RefCell::default(),
         preview: PreviewFeed::start(|pictures| with_app(|app| app.show_pictures(pictures))),
         pictures: RefCell::default(),
+        switcher: RefCell::default(),
+        shown_view: Cell::new(layout.view),
         tray: RefCell::new(None),
         told_about_discord: Cell::new(false),
         latency: RefCell::default(),
@@ -250,7 +262,9 @@ fn saved_layout(config: &Config) -> Layout {
     };
     Layout {
         tab: saved(TAB_KEY).filter(|t| (0..=1).contains(t)).unwrap_or(0),
-        view: saved(VIEW_KEY).filter(|v| (0..=1).contains(v)).unwrap_or(0),
+        view: saved(VIEW_KEY)
+            .filter(|v| (SINGLE..=MOTION).contains(v))
+            .unwrap_or(SINGLE),
         per_page: saved(PER_PAGE_KEY)
             .filter(|n| PAGE_SIZES.contains(n))
             .unwrap_or(DEFAULT_PAGE_SIZE),
@@ -462,7 +476,7 @@ impl App {
             let rows: Vec<CameraItem> = config
                 .streams
                 .iter()
-                .map(|s| camera_item(s, statuses.iter().find(|st| st.id == s.id)))
+                .map(|s| camera_item(s, statuses.iter().find(|st| st.id == s.id), false))
                 .collect();
             self.cameras.set_vec(rows);
             *self.row_ids.borrow_mut() = config.streams.iter().map(|s| s.id).collect();
@@ -485,11 +499,14 @@ impl App {
         let statuses = self.core.statuses();
         {
             let config = self.core.config.borrow();
+            let motion = ui.get_view() == MOTION;
+            let switcher = self.switcher.borrow();
             for (i, id) in self.row_ids.borrow().iter().enumerate() {
                 let Some(s) = config.stream(*id) else {
                     continue;
                 };
-                let item = camera_item(s, statuses.iter().find(|st| st.id == *id));
+                let moving = motion && switcher.is_moving(*id);
+                let item = camera_item(s, statuses.iter().find(|st| st.id == *id), moving);
                 if self.cameras.row_data(i).as_ref() != Some(&item) {
                     self.cameras.set_row_data(i, item);
                 }
@@ -550,6 +567,16 @@ impl App {
     /// The tab, the view, the page or the page size changed: shows the right page and the
     /// pictures that go with it.
     fn layout_changed(self: &Rc<Self>) {
+        if let Some(ui) = self.ui() {
+            let view = ui.get_view();
+            if view == MOTION && self.shown_view.get() != MOTION {
+                self.open_motion();
+            }
+            self.shown_view.set(view);
+            if ui.get_tab() != 0 {
+                ui.set_fullscreen(false);
+            }
+        }
         self.update_rows();
         self.set_picture_size();
         self.sync_preview();
@@ -634,18 +661,37 @@ impl App {
         let Some(ui) = self.ui() else { return };
         let window = ui.window();
         let visible = window.is_visible() && !window.is_minimized() && ui.get_tab() == 0;
-        let grid = ui.get_view() == 1;
-        let wanted: Vec<Uuid> = {
+        let view = ui.get_view();
+        let grid = view == GRID;
+        let wanted: Vec<Wanted> = {
             let config = self.core.config.borrow();
-            let candidates = match (visible, grid) {
-                (false, _) => Vec::new(),
-                (true, true) => self.tile_ids.borrow().clone(),
-                (true, false) => self.selected_id().into_iter().collect(),
+            let enabled = |id: &Uuid| config.stream(*id).is_some_and(|s| s.enabled);
+            let shown = |id: Uuid| Wanted {
+                id,
+                shown: true,
+                watch: None,
             };
-            candidates
-                .into_iter()
-                .filter(|id| config.stream(*id).is_some_and(|s| s.enabled))
-                .collect()
+            let mut wanted: Vec<Wanted> = match (visible, view) {
+                (false, _) => Vec::new(),
+                (true, GRID) => self.tile_ids.borrow().iter().copied().map(shown).collect(),
+                (true, _) => self.selected_id().into_iter().map(shown).collect(),
+            };
+            wanted.retain(|w| enabled(&w.id));
+            if visible && view == MOTION {
+                // Every watched camera, shown or not.
+                for s in watched(&config) {
+                    let watch = Some(s.motion.sensitivity);
+                    match wanted.iter_mut().find(|w| w.id == s.id) {
+                        Some(w) => w.watch = watch,
+                        None => wanted.push(Wanted {
+                            id: s.id,
+                            shown: false,
+                            watch,
+                        }),
+                    }
+                }
+            }
+            wanted
         };
         // A camera may not exist yet (it was just enabled); the next tick tries again.
         if !self.preview.show(&wanted, |id| self.core.open_preview(id)) {
@@ -653,7 +699,7 @@ impl App {
         }
         // The worker draws every picture again; until then keep the ones that stay.
         let mut pictures = self.pictures.borrow_mut();
-        pictures.retain(|id| wanted.contains(id));
+        pictures.retain(|id| wanted.iter().any(|w| w.shown && w.id == *id));
         if grid || !self.selected_id().is_some_and(|id| pictures.contains(&id)) {
             ui.set_preview_image(Image::default());
         }
@@ -667,7 +713,7 @@ impl App {
     /// Takes the pictures the preview worker made. Runs on the UI thread.
     fn show_pictures(&self, batch: Vec<Picture>) {
         let Some(ui) = self.ui() else { return };
-        let grid = ui.get_view() == 1;
+        let grid = ui.get_view() == GRID;
         let selected = self.selected_id();
         for (id, picture) in batch {
             {
@@ -694,10 +740,10 @@ impl App {
     fn set_picture_size(&self) {
         let Some(ui) = self.ui() else { return };
         let scale = ui.window().scale_factor();
-        let (width, height) = if ui.get_view() == 1 {
-            (ui.get_tile_width(), ui.get_tile_height())
-        } else {
-            (ui.get_preview_width(), ui.get_preview_height())
+        let (width, height) = match ui.get_view() {
+            GRID => (ui.get_tile_width(), ui.get_tile_height()),
+            MOTION => (ui.get_motion_width(), ui.get_motion_height()),
+            _ => (ui.get_preview_width(), ui.get_preview_height()),
         };
         self.preview
             .set_target((width * scale) as u32, (height * scale) as u32);
@@ -725,7 +771,7 @@ impl App {
             return;
         };
         let status = self.core.status(s.id);
-        let item = camera_item(&s, status.as_ref());
+        let item = camera_item(&s, status.as_ref(), false);
         ui.set_selected_name(item.name);
         ui.set_selected_state(item.state);
         ui.set_selected_chip(item.chip);
@@ -841,7 +887,7 @@ impl App {
         self.update_preview_message();
     }
 
-    fn tick_window(&self) {
+    fn tick_window(self: &Rc<Self>) {
         let Some(ui) = self.ui() else { return };
         let window = ui.window();
         if window.is_visible()
@@ -855,8 +901,95 @@ impl App {
         if let Some(dark) = os_dark(&ui) {
             ui.set_os_dark(dark);
         }
+        self.tick_motion();
         // The pictures are scaled to the size they are shown at, which follows the window.
         self.set_picture_size();
+    }
+
+    // ----- motion -----
+
+    /// The Motion view opens: shows a watched camera, unless one is selected already.
+    fn open_motion(&self) {
+        let first = {
+            let config = self.core.config.borrow();
+            let selected = self.selected_id();
+            let watched: Vec<Uuid> = watched(&config).map(|s| s.id).collect();
+            match selected {
+                Some(id) if watched.contains(&id) => None,
+                _ => watched.first().copied(),
+            }
+        };
+        if let Some(id) = first {
+            self.select(id);
+            if let Some(ui) = self.ui() {
+                ui.set_has_selection(true);
+            }
+        }
+    }
+
+    /// Switches the Motion view to the camera that moves, and shows what it found.
+    fn tick_motion(self: &Rc<Self>) {
+        let Some(ui) = self.ui() else { return };
+        let now = Instant::now();
+        let (watched, settings): (Vec<Uuid>, _) = {
+            let config = self.core.config.borrow();
+            (
+                watched(&config).map(|s| s.id).collect(),
+                config.settings.motion,
+            )
+        };
+        ui.set_motion_watched(watched.len() as i32);
+        if ui.get_view() != MOTION || ui.get_tab() != 0 {
+            return;
+        }
+        let found = self.preview.motion();
+        let moving: Vec<(Uuid, bool)> = watched
+            .iter()
+            .map(|id| (*id, found.get(id).copied().unwrap_or(false)))
+            .collect();
+        let selected = self.selected_id();
+        let next = {
+            let mut switcher = self.switcher.borrow_mut();
+            // A camera picked in the rail.
+            if let Some(id) = selected {
+                switcher.show(id, now);
+            }
+            switcher.update(
+                now,
+                &moving,
+                Duration::from_secs(settings.hold_seconds.into()),
+                Duration::from_secs(settings.min_seconds.into()),
+            )
+        };
+        if let Some(id) = next.filter(|id| Some(*id) != selected) {
+            tracing::debug!(%id, "motion: switching camera");
+            self.select(id);
+            self.on_selection();
+        }
+        let switcher = self.switcher.borrow();
+        let (active, text) = match self.selected_id() {
+            Some(id) => (
+                switcher.is_moving(id),
+                last_motion_text(switcher.is_moving(id), switcher.last_motion(id), now),
+            ),
+            None => (false, String::new()),
+        };
+        ui.set_motion_active(active);
+        if ui.get_motion_text() != text.as_str() {
+            ui.set_motion_text(text.into());
+        }
+        // The rail's MOTION tags.
+        drop(switcher);
+        let switcher = self.switcher.borrow();
+        for (i, id) in self.row_ids.borrow().iter().enumerate() {
+            if let Some(mut item) = self.cameras.row_data(i) {
+                let moving = switcher.is_moving(*id);
+                if item.moving != moving {
+                    item.moving = moving;
+                    self.cameras.set_row_data(i, item);
+                }
+            }
+        }
     }
 
     // ----- actions -----
@@ -1085,8 +1218,16 @@ impl App {
     }
 }
 
+/// The streams the Motion view watches, in the rail's order.
+fn watched(config: &Config) -> impl Iterator<Item = &StreamConfig> {
+    config
+        .streams
+        .iter()
+        .filter(|s| s.enabled && s.motion.watch)
+}
+
 /// A stream's row in the rail.
-fn camera_item(stream: &StreamConfig, status: Option<&CameraStatus>) -> CameraItem {
+fn camera_item(stream: &StreamConfig, status: Option<&CameraStatus>, moving: bool) -> CameraItem {
     let (state, chip) = cam_state(stream.enabled, status);
     let url = stream.url();
     let host = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
@@ -1095,6 +1236,7 @@ fn camera_item(stream: &StreamConfig, status: Option<&CameraStatus>) -> CameraIt
         host: host.into(),
         state,
         chip: chip.into(),
+        moving,
     }
 }
 

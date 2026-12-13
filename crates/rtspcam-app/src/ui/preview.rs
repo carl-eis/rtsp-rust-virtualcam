@@ -1,6 +1,7 @@
 //! The live pictures: a worker thread takes the newest picture of every stream on show (the
 //! selected one, or the grid's open page), scales each to the size it is shown at and converts
-//! it to RGBA, then hands the finished images to the UI thread.
+//! it to RGBA, then hands the finished images to the UI thread. In the Motion view it also
+//! looks for motion in the pictures of the watched streams, shown or not.
 //!
 //! The UI thread never touches the pipeline or does pixel work: it only swaps in images that
 //! are ready. At most one batch of images is on its way to the UI at a time, so a busy UI is
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtspcam_core::FitMode;
 use rtspcam_engine::Preview;
@@ -21,23 +22,47 @@ use rtspcam_pipeline::{Frame, Matrix, Scaler};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use uuid::Uuid;
 
+use super::motion::Detector;
+
 /// How often the worker looks for a new picture of a single stream (about the display rate
 /// of a camera).
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// The same for several streams at once (the grid): about 12 pictures a second each.
 const GRID_INTERVAL: Duration = Duration::from_millis(80);
+/// How often a watched stream's picture is looked at for motion.
+const MOTION_INTERVAL: Duration = Duration::from_millis(200);
+/// The picture size asked of a stream that is only watched for motion, not shown. The
+/// decoder may then make small pictures, where it can and nothing else needs larger ones.
+const MOTION_SIZE: (u32, u32) = (320, 180);
 
 /// A stream's new picture, or `None` when it has stopped having one.
 pub(crate) type Picture = (Uuid, Option<SharedPixelBuffer<Rgba8Pixel>>);
 
+/// A stream the worker is to keep open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Wanted {
+    pub(crate) id: Uuid,
+    /// Its picture is shown.
+    pub(crate) shown: bool,
+    /// It is watched for motion, at this sensitivity (1 to 100).
+    pub(crate) watch: Option<u8>,
+}
+
+struct Slot {
+    wanted: Wanted,
+    preview: Arc<Preview>,
+}
+
 #[derive(Default)]
 struct Shared {
-    /// The streams on show. Dropping a [`Preview`] releases an on-demand stream.
-    slots: Mutex<Vec<(Uuid, Arc<Preview>)>>,
+    /// The streams open. Dropping a [`Preview`] releases an on-demand stream.
+    slots: Mutex<Vec<Arc<Slot>>>,
     /// The size each picture is shown at, in physical pixels.
     target: Mutex<(u32, u32)>,
-    /// Bumped whenever the set of streams changes, so late pictures for the old set are
-    /// thrown away.
+    /// Whether each watched stream shows motion now.
+    motion: Mutex<HashMap<Uuid, bool>>,
+    /// Bumped whenever the set of streams shown changes, so late pictures for the old set
+    /// are thrown away.
     generation: AtomicU64,
     /// A batch of images is on its way to the UI thread.
     pending: AtomicBool,
@@ -45,7 +70,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn slots(&self) -> Vec<(Uuid, Arc<Preview>)> {
+    fn slots(&self) -> Vec<Arc<Slot>> {
         self.slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -73,26 +98,38 @@ impl PreviewFeed {
         Self { shared, thread }
     }
 
-    /// Shows the streams `wanted` instead of whatever was shown, and returns whether that
-    /// changed anything. Streams already on show stay open (an on-demand stream doesn't
+    /// Keeps the streams `wanted` open instead of whatever was, and returns whether the
+    /// streams shown changed. Streams already open stay open (an on-demand stream doesn't
     /// reconnect); the others are opened with `open`, which may fail (the camera doesn't
     /// exist yet), in which case the next call tries again.
-    pub(crate) fn show(&self, wanted: &[Uuid], open: impl Fn(Uuid) -> Option<Preview>) -> bool {
+    pub(crate) fn show(&self, wanted: &[Wanted], open: impl Fn(Uuid) -> Option<Preview>) -> bool {
         let mut slots = self
             .shared
             .slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut old = std::mem::take(&mut *slots);
-        let before: Vec<Uuid> = old.iter().map(|(id, _)| *id).collect();
-        for &id in wanted {
-            let slot = match old.iter().position(|(have, _)| *have == id) {
-                Some(i) => Some(old.swap_remove(i)),
-                None => open(id).map(|preview| (id, Arc::new(preview))),
+        let shown = |slots: &[Arc<Slot>]| -> Vec<Uuid> {
+            slots
+                .iter()
+                .filter(|s| s.wanted.shown)
+                .map(|s| s.wanted.id)
+                .collect()
+        };
+        let before = shown(&old);
+        for w in wanted {
+            let preview = match old.iter().position(|s| s.wanted.id == w.id) {
+                Some(i) => Some(old.swap_remove(i).preview.clone()),
+                None => open(w.id).map(Arc::new),
             };
-            slots.extend(slot);
+            slots.extend(preview.map(|preview| {
+                Arc::new(Slot {
+                    wanted: *w,
+                    preview,
+                })
+            }));
         }
-        let changed = !slots.iter().map(|(id, _)| id).eq(before.iter());
+        let changed = shown(&slots) != before;
         if changed {
             self.shared.generation.fetch_add(1, Ordering::SeqCst);
         }
@@ -107,6 +144,15 @@ impl PreviewFeed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = (width, height);
     }
+
+    /// Whether each watched stream shows motion now.
+    pub(crate) fn motion(&self) -> HashMap<Uuid, bool> {
+        self.shared
+            .motion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl Drop for PreviewFeed {
@@ -119,6 +165,45 @@ impl Drop for PreviewFeed {
     }
 }
 
+/// What the worker keeps about a watched stream.
+#[derive(Default)]
+struct Watch {
+    detector: Detector,
+    /// The picture last looked at, and when.
+    frame: Option<Arc<Frame>>,
+    looked: Option<Instant>,
+    moving: bool,
+}
+
+impl Watch {
+    /// Looks at the stream's newest picture, if it is time to.
+    fn look(&mut self, id: Uuid, frame: Option<Arc<Frame>>, sensitivity: u8, now: Instant) {
+        let Some(frame) = frame else {
+            // No picture (the stream dropped): nothing moves.
+            *self = Self::default();
+            return;
+        };
+        let was_moving = self.moving;
+        let due = self
+            .looked
+            .is_none_or(|at| now.saturating_duration_since(at) >= MOTION_INTERVAL);
+        let new = !self.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame));
+        if due && new {
+            self.moving = self.detector.look(
+                frame.y(),
+                frame.width() as usize,
+                frame.height() as usize,
+                sensitivity,
+            );
+            self.frame = Some(frame);
+            self.looked = Some(now);
+            if self.moving != was_moving {
+                tracing::debug!(stream = %id, moving = self.moving, "motion");
+            }
+        }
+    }
+}
+
 type Deliver = dyn Fn(Vec<Picture>) + Send + Sync;
 
 fn run(shared: &Arc<Shared>, deliver: &Arc<Deliver>) {
@@ -127,20 +212,46 @@ fn run(shared: &Arc<Shared>, deliver: &Arc<Deliver>) {
     // The picture last converted for each stream, and for which set of streams and size.
     let mut last: HashMap<Uuid, Arc<Frame>> = HashMap::new();
     let mut seen = (0, (0, 0));
+    let mut watches: HashMap<Uuid, Watch> = HashMap::new();
     let mut interval = FRAME_INTERVAL;
     while !shared.stop.load(Ordering::SeqCst) {
         thread::sleep(interval);
-        if shared.pending.load(Ordering::SeqCst) {
-            continue; // the UI hasn't taken the last batch yet
-        }
         let generation = shared.generation.load(Ordering::SeqCst);
         let slots = shared.slots();
         let target = *shared.target.lock().unwrap_or_else(PoisonError::into_inner);
-        interval = if slots.len() > 1 {
+        interval = if slots.iter().filter(|s| s.wanted.shown).count() > 1 {
             GRID_INTERVAL
         } else {
             FRAME_INTERVAL
         };
+
+        // Motion, for the watched streams.
+        let now = Instant::now();
+        watches.retain(|id, _| {
+            slots
+                .iter()
+                .any(|s| s.wanted.id == *id && s.wanted.watch.is_some())
+        });
+        let mut motion = HashMap::new();
+        for slot in &slots {
+            let Some(sensitivity) = slot.wanted.watch else {
+                continue;
+            };
+            // A stream on show is asked for its size below.
+            let frame = if slot.wanted.shown {
+                slot.preview.latest()
+            } else {
+                slot.preview.latest_for(MOTION_SIZE.0, MOTION_SIZE.1)
+            };
+            let watch = watches.entry(slot.wanted.id).or_default();
+            watch.look(slot.wanted.id, frame, sensitivity, now);
+            motion.insert(slot.wanted.id, watch.moving);
+        }
+        *shared.motion.lock().unwrap_or_else(PoisonError::into_inner) = motion;
+
+        if shared.pending.load(Ordering::SeqCst) {
+            continue; // the UI hasn't taken the last batch yet
+        }
         if seen != (generation, target) {
             // Another set of streams or another size: draw every picture again.
             seen = (generation, target);
@@ -148,7 +259,8 @@ fn run(shared: &Arc<Shared>, deliver: &Arc<Deliver>) {
         }
 
         let mut batch = Vec::new();
-        for (id, preview) in &slots {
+        for slot in slots.iter().filter(|s| s.wanted.shown) {
+            let (id, preview) = (&slot.wanted.id, &slot.preview);
             let Some(frame) = preview.latest_for(target.0, target.1) else {
                 // Nothing to show: clear the picture once.
                 if last.remove(id).is_some() {

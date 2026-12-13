@@ -84,6 +84,9 @@ pub struct AppSettings {
     /// Decode on the graphics card when this computer has one that can. Kept as set when
     /// there is none, so a config moved to a computer with one uses it there.
     pub hardware_decoding: bool,
+    /// How the window's Motion view switches between cameras.
+    #[serde(skip_serializing_if = "MotionSettings::is_default")]
+    pub motion: MotionSettings,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -96,7 +99,63 @@ impl Default for AppSettings {
             log_level: LogLevel::Info,
             theme: Theme::System,
             hardware_decoding: true,
+            motion: MotionSettings::default(),
             extra: Map::new(),
+        }
+    }
+}
+
+/// How the window's Motion view switches between the cameras it watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionSettings {
+    /// After the camera on show stops moving, wait this long before another camera's motion
+    /// takes over.
+    pub hold_seconds: u32,
+    /// Stay at least this long on a camera after switching to it.
+    pub min_seconds: u32,
+}
+
+impl MotionSettings {
+    /// Longest hold or minimum time the settings offer.
+    pub const MAX_SECONDS: u32 = 600;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for MotionSettings {
+    fn default() -> Self {
+        Self {
+            hold_seconds: 10,
+            min_seconds: 3,
+        }
+    }
+}
+
+/// Whether the window's Motion view watches a camera, and how little change counts as motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MotionWatch {
+    pub watch: bool,
+    /// 1 (only large changes count) to 100 (small changes count).
+    pub sensitivity: u8,
+}
+
+impl MotionWatch {
+    pub const MAX_SENSITIVITY: u8 = 100;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for MotionWatch {
+    fn default() -> Self {
+        Self {
+            watch: false,
+            sensitivity: 50,
         }
     }
 }
@@ -128,6 +187,10 @@ pub struct StreamConfig {
     pub picture: Picture,
     /// Only connect while an app is using the webcam or the preview is open.
     pub on_demand: bool,
+    /// Watched by the window's Motion view. Only the window uses it: changing it doesn't
+    /// touch the stream or its virtual camera (see [`StreamConfig::same_camera`]).
+    #[serde(skip_serializing_if = "MotionWatch::is_default")]
+    pub motion: MotionWatch,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -150,12 +213,22 @@ impl Default for StreamConfig {
             fit_mode: FitMode::default(),
             picture: Picture::default(),
             on_demand: true,
+            motion: MotionWatch::default(),
             extra: Map::new(),
         }
     }
 }
 
 impl StreamConfig {
+    /// Whether `other` makes the same camera: equal in everything but the window-only
+    /// settings ([`motion`](Self::motion)), so the stream needn't restart.
+    pub fn same_camera(&self, other: &Self) -> bool {
+        Self {
+            motion: other.motion,
+            ..self.clone()
+        } == *other
+    }
+
     /// A new enabled stream with default settings and a fresh id.
     pub fn new(name: impl Into<String>, host: impl Into<String>) -> Self {
         Self {
@@ -420,6 +493,44 @@ mod tests {
         let url = s.url();
         assert!(!url.contains("admin") && !url.contains("hunter2") && !url.contains('@'));
         assert_eq!(s.credentials(), Some(("admin", "hunter2")));
+    }
+
+    #[test]
+    fn motion_settings_are_window_only_and_left_out_when_default() {
+        let a = stream("10.0.0.2", 554, "/x");
+        let mut b = a.clone();
+        b.motion = MotionWatch {
+            watch: true,
+            sensitivity: 80,
+        };
+        assert!(a.same_camera(&b) && b.same_camera(&a));
+        b.path = "/y".into();
+        assert!(!a.same_camera(&b));
+
+        // Nothing new in the file until the settings are used.
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json.get("motion").is_none());
+        let json = serde_json::to_value(AppSettings::default()).unwrap();
+        assert!(json.get("motion").is_none());
+
+        let read: StreamConfig =
+            serde_json::from_value(json!({ "host": "cam", "motion": { "watch": true } })).unwrap();
+        assert_eq!(
+            read.motion,
+            MotionWatch {
+                watch: true,
+                sensitivity: 50
+            }
+        );
+        let read: AppSettings =
+            serde_json::from_value(json!({ "motion": { "hold_seconds": 30 } })).unwrap();
+        assert_eq!(
+            read.motion,
+            MotionSettings {
+                hold_seconds: 30,
+                min_seconds: 3
+            }
+        );
     }
 
     #[test]
