@@ -1,0 +1,170 @@
+// The Logs tab: the app's latest log lines, to read or to copy into a bug report. The Rust
+// side (src/ui/logs_tab.rs) fills in the lines.
+
+import { ListView } from "std-widgets.slint";
+import { Caption, Mono, ToolButton, Ui } from "theme.slint";
+
+export struct LogRow {
+    text: string,
+    // 0: error, 1: warning, 2: information, 3: detail.
+    level: int,
+}
+
+export global LogsTab {
+    in property <[LogRow]> lines;
+    // Every line as one text, filled in by `prepare-copy`.
+    in property <string> all-text;
+    // Keep the newest line in view.
+    in-out property <bool> follow: true;
+    // Goes up by one whenever lines were added.
+    in property <int> added;
+    // "Copied 120 lines", shown for a moment.
+    in property <string> note;
+    callback prepare-copy();
+    callback copied();
+    callback clear();
+    callback open-folder();
+}
+
+export component LogsPage inherits Rectangle {
+    function scroll-end() {
+        list.content-y = min(0px, list.visible-height - list.content-height);
+    }
+
+    // The list only measures the lines it has shown, so its length is a guess that gets better
+    // each time it is scrolled to the end: do it a few times in a row.
+    property <int> passes;
+    function follow-now() {
+        root.scroll-end();
+        root.passes = 8;
+    }
+    Timer {
+        interval: 30ms;
+        running: root.passes > 0;
+        triggered => {
+            root.passes -= 1;
+            if (LogsTab.follow) {
+                root.scroll-end();
+            }
+        }
+    }
+
+    property <int> added: LogsTab.added;
+    changed added => {
+        if (LogsTab.follow) {
+            root.follow-now();
+        }
+    }
+    init => {
+        root.passes = 8;
+    }
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Caption {
+                    text: "LOGS";
+                }
+
+                Text {
+                    text: LogsTab.note != "" ? LogsTab.note : "The latest lines since the app started. Copy them to share what happened.";
+                    color: LogsTab.note != "" ? Ui.accent-ink : Ui.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+
+            ToolButton {
+                text: LogsTab.follow ? "Following" : "Follow";
+                label: "Keep the newest line in view";
+                kind: LogsTab.follow ? primary : normal;
+                clicked => {
+                    LogsTab.follow = !LogsTab.follow;
+                    if (LogsTab.follow) {
+                        root.follow-now();
+                    }
+                }
+            }
+
+            ToolButton {
+                text: "Copy all";
+                clicked => {
+                    LogsTab.prepare-copy();
+                    clip.text = LogsTab.all-text;
+                    clip.select-all();
+                    clip.copy();
+                    clip.text = "";
+                    LogsTab.copied();
+                }
+            }
+
+            ToolButton {
+                text: "Clear";
+                clicked => {
+                    LogsTab.clear();
+                }
+            }
+
+            ToolButton {
+                text: "Open logs folder";
+                clicked => {
+                    LogsTab.open-folder();
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: Ui.panel;
+            border-width: 1px;
+            border-color: Ui.border;
+            border-radius: 12px;
+            clip: true;
+
+            if LogsTab.lines.length == 0: Text {
+                text: "Nothing logged yet.";
+                color: Ui.faint;
+            }
+
+            list := ListView {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: parent.height - 12px;
+                for line in LogsTab.lines: Rectangle {
+                    height: row.preferred-height + 6px;
+                    row := Mono {
+                        x: 8px;
+                        y: 3px;
+                        width: parent.width - 16px;
+                        text: line.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: top;
+                        color: line.level == 0 ? Ui.danger-text : line.level == 1 ? Ui.accent-ink : line.level == 3 ? Ui.faint : Ui.text-2;
+                    }
+                }
+                scrolled => {
+                    // Scrolling up stops following; back at the end it starts again.
+                    if (root.passes == 0) {
+                        LogsTab.follow = self.content-y <= self.visible-height - self.content-height + 24px;
+                    }
+                }
+            }
+        }
+    }
+
+    // Holds the text for a moment so it can be put on the clipboard.
+    clip := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+    }
+}

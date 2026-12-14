@@ -14,6 +14,7 @@ mod core;
 mod discord_tab;
 mod discover_dialog;
 mod files;
+mod logs_tab;
 mod message;
 mod motion;
 mod picture_dialog;

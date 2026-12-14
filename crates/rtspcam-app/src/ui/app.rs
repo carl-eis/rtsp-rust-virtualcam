@@ -117,6 +117,7 @@ pub(crate) struct App {
     pub(crate) test_generation: Arc<AtomicU64>,
     #[cfg(feature = "discord")]
     pub(crate) discord: Option<super::discord_tab::DiscordUi>,
+    pub(crate) logs: super::logs_tab::Logs,
 }
 
 thread_local! {
@@ -189,6 +190,7 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
         test_generation: Arc::default(),
         #[cfg(feature = "discord")]
         discord: discord.map(super::discord_tab::DiscordUi::new),
+        logs: super::logs_tab::Logs::new(),
     });
     CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&app));
 
@@ -200,6 +202,7 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     controls_dialog::connect(&app);
     controls::connect(&app);
     settings_dialog::connect(&app);
+    super::logs_tab::connect(&app);
     #[cfg(feature = "discord")]
     {
         super::discord_tab::connect(&app);
@@ -936,6 +939,7 @@ impl App {
         }
         self.tick_motion();
         controls::sync(self);
+        super::logs_tab::sync(self);
         // The pictures are scaled to the size they are shown at, which follows the window.
         self.set_picture_size();
     }
@@ -1229,7 +1233,7 @@ impl App {
         }
     }
 
-    fn open_logs(self: &Rc<Self>) {
+    pub(crate) fn open_logs(self: &Rc<Self>) {
         let opened = paths::log_dir().map_err(|e| e.to_string()).and_then(|dir| {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             rtspcam_platform::desktop::open_folder(&dir)
