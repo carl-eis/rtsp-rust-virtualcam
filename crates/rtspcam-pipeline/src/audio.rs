@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use futures::StreamExt as _;
 use retina::client::{Demuxed, PlayOptions, SessionOptions, SetupOptions};
 use retina::codec::CodecItem;
+use url::Url;
 
 use crate::error::{ErrorKind, PipelineError};
 use crate::source::{SourceOptions, host_port, pick_video_stream};
@@ -268,6 +269,36 @@ impl AudioSource {
     }
 
     async fn connect_inner(opts: &SourceOptions, with_video: bool) -> Result<Self, Failure> {
+        let camera = host_port(&opts.url);
+        let attempt = if with_video {
+            "sound with video"
+        } else {
+            "sound only"
+        };
+        let started = std::time::Instant::now();
+        // Every step is logged with retina's own error text, which names the connection
+        // and the request; the app's message keeps only the summary.
+        let step = |name: &'static str| {
+            let camera = camera.clone();
+            move |e: &retina::Error| {
+                tracing::warn!(
+                    %camera,
+                    attempt,
+                    step = name,
+                    after_ms = started.elapsed().as_millis(),
+                    error = %e,
+                    "sound connection failed"
+                );
+            }
+        };
+        tracing::info!(
+            %camera,
+            attempt,
+            url = %opts.url,
+            transport = ?opts.transport,
+            with_credentials = opts.credentials.is_some(),
+            "sound connection: DESCRIBE"
+        );
         let before = |e: retina::Error| Failure::Before(e.into());
         let session_opts = SessionOptions::default()
             .creds(
@@ -281,7 +312,34 @@ impl AudioSource {
             .user_agent(format!("RTSP Cam/{}", env!("CARGO_PKG_VERSION")));
         let mut session = retina::client::Session::describe(opts.url.clone(), session_opts)
             .await
+            .inspect_err(step("DESCRIBE"))
             .map_err(before)?;
+        tracing::info!(
+            %camera,
+            attempt,
+            server = ?session.tool(),
+            after_ms = started.elapsed().as_millis(),
+            "sound connection: the camera described {} stream(s)",
+            session.streams().len()
+        );
+        for (i, s) in session.streams().iter().enumerate() {
+            tracing::info!(
+                %camera,
+                stream = i,
+                media = s.media(),
+                encoding = s.encoding_name(),
+                payload_type = s.rtp_payload_type(),
+                clock_rate = s.clock_rate_hz(),
+                channels = ?s.channels(),
+                control = ?s.control().map(Url::as_str),
+                "sound connection: stream"
+            );
+        }
+        tracing::info!(
+            %camera,
+            "sound connection: SDP\n{}",
+            String::from_utf8_lossy(session.sdp()).trim_end()
+        );
         let (stream_index, info) = pick_audio_stream(session.streams().iter().map(|s| {
             (
                 s.media(),
@@ -290,7 +348,9 @@ impl AudioSource {
                 s.channels().map(u16::from),
             )
         }))
+        .inspect_err(|e| tracing::warn!(%camera, attempt, error = %e, "no usable sound stream"))
         .map_err(Failure::Before)?;
+        tracing::info!(%camera, attempt, stream = stream_index, format = %info, "sound connection: picked the sound stream");
         let transport = || match opts.transport {
             rtspcam_core::Transport::Tcp => retina::client::Transport::Tcp(Default::default()),
             rtspcam_core::Transport::Udp => retina::client::Transport::Udp(Default::default()),
@@ -298,21 +358,39 @@ impl AudioSource {
         if with_video {
             let (video_index, _) = pick_video_stream(session.streams())
                 .map_err(|e| Failure::Before(AudioSourceError::Rtsp(e)))?;
+            tracing::info!(%camera, attempt, stream = video_index, "sound connection: SETUP video");
             session
                 .setup(video_index, SetupOptions::default().transport(transport()))
                 .await
+                .inspect_err(step("SETUP video"))
                 .map_err(before)?;
         }
+        tracing::info!(%camera, attempt, stream = stream_index, "sound connection: SETUP sound");
         session
             .setup(stream_index, SetupOptions::default().transport(transport()))
             .await
+            .inspect_err(step("SETUP sound"))
             .map_err(before)?;
+        tracing::info!(
+            %camera,
+            attempt,
+            after_ms = started.elapsed().as_millis(),
+            "sound connection: PLAY"
+        );
         let demuxed = session
             .play(PlayOptions::default())
             .await
+            .inspect_err(step("PLAY"))
             .map_err(|e| Failure::AtPlay(e.into()))?
             .demuxed()
+            .inspect_err(step("reading the streams"))
             .map_err(before)?;
+        tracing::info!(
+            %camera,
+            attempt,
+            after_ms = started.elapsed().as_millis(),
+            "sound connection: playing"
+        );
         Ok(Self {
             demuxed: Box::pin(demuxed),
             stream_index,

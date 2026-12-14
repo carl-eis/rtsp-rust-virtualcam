@@ -11,8 +11,9 @@ import {
 } from "dialogs.slint";
 import { DiscordPage, DiscordTab } from "discord.slint";
 import { CamControls, ControlsLayer } from "controls.slint";
+import { LogsPage, LogsTab } from "logs.slint";
 
-export { CamControls, ControlsDialog, DiscordTab, DiscoverDialog, MessageDialog, PictureDialog, SettingsDialog, StreamDialog }
+export { CamControls, ControlsDialog, DiscordTab, DiscoverDialog, LogsTab, MessageDialog, PictureDialog, SettingsDialog, StreamDialog }
 
 // The `theme` setting.
 export enum Theme { system, light, dark }
@@ -559,7 +560,7 @@ export component MainWindow inherits Window {
     in property <bool> os-dark;
     out property <bool> dark: Palette.color-scheme == ColorScheme.unknown ? root.os-dark : Palette.color-scheme == ColorScheme.dark;
 
-    // 0: Cameras, 1: Discord.
+    // 0: Cameras, 1: Discord, 2: Logs.
     in-out property <int> tab;
     // 0: one camera, 1: the grid, 2: motion (one camera, switching to the one that moves).
     in-out property <int> view;
@@ -739,6 +740,16 @@ export component MainWindow inherits Window {
                                 on: root.tab == 1;
                                 clicked => {
                                     root.tab = 1;
+                                    root.layout-changed();
+                                }
+                            }
+
+                            Segment {
+                                text: "Logs";
+                                pad: 16px;
+                                on: root.tab == 2;
+                                clicked => {
+                                    root.tab = 2;
                                     root.layout-changed();
                                 }
                             }
@@ -1572,6 +1583,11 @@ export component MainWindow inherits Window {
                 padding: 10px;
                 DiscordPage { }
             }
+        }
+
+        if root.tab == 2: LogsPage {
+            vertical-stretch: 1;
+            background: Ui.bg;
         }
 
         // ----- status bar -----

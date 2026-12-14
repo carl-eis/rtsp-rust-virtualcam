@@ -108,3 +108,22 @@ stream dialog, which is already as tall as the smallest window.
   output device list in Settings.
 - **Two sessions on one camera:** that a camera serving video and the extra audio session
   at once stays stable (Tapo cameras allow several RTSP clients).
+
+## Follow-up: sound on Tapo cameras, and the Logs tab (2026-12-14)
+
+On a real Tapo camera the sound session ended with "EOF while expecting response to PLAY".
+A first fix (asking again with the video stream set up as well, PR #27) did not help on that
+camera, so the cause is still open. To find it:
+
+- A **Logs** tab next to Cameras and Discord shows the latest 2000 log lines since the app
+  started (`rtspcam_core::logging::recent`, filled by a third `fmt` layer), with Copy all,
+  Clear (the page only; the file keeps everything), Follow and Open logs folder.
+  `ui/logs.slint`, `src/ui/logs_tab.rs`.
+- The sound connection logs every step at info level: the URL (which never has the password),
+  the streams and the whole SDP the camera described, which stream was picked, each SETUP,
+  PLAY, and on failure the step, the time since the start and retina's full error with the
+  connection and message details. Both attempts (sound only, sound with video) are labelled.
+
+An idea not yet tested: the camera may limit how many RTSP sessions it serves at once, and the
+sound session is one more on top of the video. If the logs point that way, the sound should
+ride on the video session the app already has instead of a session of its own.
