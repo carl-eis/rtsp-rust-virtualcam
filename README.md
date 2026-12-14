@@ -79,8 +79,8 @@ of checks that still need a person.
   - **Sound:** the speaker button turns the camera's sound on, with a volume slider and a
     level meter. Sound starts muted and plays only for the camera on show (in the Motion
     view it follows the picture). G.711 and uncompressed sound play; a camera set to AAC is
-    told apart and not played yet. The app opens a second connection to the camera for the
-    sound, only while it is on.
+    told apart and not played yet. The sound comes over the same connection as the
+    picture, so cameras that allow only one connection (Tapo ones) work too.
   - **Pan and tilt:** a camera that can turn (ONVIF PTZ, for example a Tapo C210 on port
     2020) gets a round pad of arrows on the picture: hold an arrow to move, let go to stop.
     **Positions** lists the camera's saved positions and saves the current one. Cameras

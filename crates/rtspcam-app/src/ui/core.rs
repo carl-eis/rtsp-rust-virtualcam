@@ -75,6 +75,11 @@ impl Core {
         self.with_manager(|m| m.set_paused(paused));
     }
 
+    /// Where camera `id`'s sound comes out.
+    pub(crate) fn audio(&self, id: Uuid) -> Option<rtspcam_pipeline::AudioTap> {
+        self.with_manager(|m| m.audio(id)).flatten()
+    }
+
     /// The manager's async runtime, for background work started by dialogs.
     pub(crate) fn runtime(&self) -> Option<Handle> {
         self.with_manager(|m| m.handle().clone())

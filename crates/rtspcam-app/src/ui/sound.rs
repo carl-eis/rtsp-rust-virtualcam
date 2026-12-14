@@ -1,12 +1,12 @@
-//! The sound of the camera on show: a worker thread opens an audio-only RTSP session to the
-//! camera (`rtspcam_pipeline::audio`), decodes it and plays it on the output device
-//! (`rtspcam-audio`). The UI thread only starts and drops [`Listener`]s and reads what they
-//! report.
+//! The sound of the camera on show: a worker thread listens to the camera's [`AudioTap`]
+//! (the sound its video session carries, `rtspcam_pipeline::audio`) and plays it on the output
+//! device (`rtspcam-audio`). The UI thread only starts and drops [`Listener`]s and reads what
+//! they report.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rtspcam_pipeline::SourceOptions;
+use rtspcam_pipeline::AudioTap;
 use uuid::Uuid;
 
 /// What a [`Listener`] is doing.
@@ -41,19 +41,21 @@ impl Shared {
 pub(crate) struct Listener {
     /// The camera.
     pub(crate) id: Uuid,
-    /// What it was started with; a change means starting again.
-    pub(crate) source: String,
+    /// The tap it listens to; the camera getting another one means starting again.
+    pub(crate) tap: AudioTap,
+    /// The output device it was started with.
+    pub(crate) output: String,
     shared: Arc<Shared>,
     /// Dropping it stops the worker.
     _stop: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Listener {
-    /// Starts playing `source`'s sound on output device `output` (empty: the system's default).
+    /// Starts playing `tap`'s sound on output device `output` (empty: the system's default).
     pub(crate) fn start(
         runtime: tokio::runtime::Handle,
         id: Uuid,
-        source: SourceOptions,
+        tap: AudioTap,
         output: &str,
         volume: u8,
     ) -> Self {
@@ -63,12 +65,12 @@ impl Listener {
             level: AtomicU32::new(0),
         });
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let key = fingerprint(&source, output);
         let worker = shared.clone();
-        let output = output.to_owned();
+        let device = output.to_owned();
+        let source = tap.clone();
         let spawned = std::thread::Builder::new()
             .name("camera-sound".into())
-            .spawn(move || imp::run(&runtime, &source, &output, &worker, stopped));
+            .spawn(move || imp::run(&runtime, &source, &device, &worker, stopped));
         if let Err(e) = spawned {
             shared.set(SoundState::Failed {
                 text: format!("Could not start the sound: {e}"),
@@ -77,7 +79,8 @@ impl Listener {
         }
         Self {
             id,
-            source: key,
+            tap,
+            output: output.to_owned(),
             shared,
             _stop: stop,
         }
@@ -103,17 +106,6 @@ impl Listener {
     }
 }
 
-/// What a listener for `source` on `output` is started with, to notice a change. Without the
-/// password itself.
-pub(crate) fn fingerprint(source: &SourceOptions, output: &str) -> String {
-    let user = source.credentials.as_ref().map(|c| c.username.as_str());
-    let password = source.credentials.as_ref().map(|c| c.password.len());
-    format!(
-        "{} {user:?} {password:?} {:?} {output}",
-        source.url, source.transport
-    )
-}
-
 /// The gain for a volume of 0 to 100: squared, so the slider feels even.
 #[cfg_attr(not(feature = "sound"), allow(dead_code))]
 fn gain(volume: u32) -> f32 {
@@ -134,19 +126,18 @@ mod imp {
     use std::time::Duration;
 
     use rtspcam_audio::{BlockQueue, Converter, DEFAULT_DEVICE, Level, Playback};
-    use rtspcam_pipeline::{AudioSource, AudioSourceError, SourceOptions};
+    use rtspcam_pipeline::{AudioTap, TapState};
+    use tokio::sync::broadcast::error::RecvError;
 
     use super::{Shared, SoundState, gain, meter};
 
     /// The most sound waiting to be played. Above it the oldest is dropped, so what is heard
     /// stays close to live.
     const LAG_LIMIT: Duration = Duration::from_millis(300);
-    /// How long to wait before connecting again after the camera drops the sound.
-    const RETRY_AFTER: Duration = Duration::from_secs(3);
 
     pub(super) fn run(
         runtime: &tokio::runtime::Handle,
-        source: &SourceOptions,
+        tap: &AudioTap,
         output: &str,
         shared: &Arc<Shared>,
         stopped: tokio::sync::oneshot::Receiver<()>,
@@ -175,74 +166,91 @@ mod imp {
             tokio::select! {
                 // Fires when the listener is dropped.
                 _ = stopped => {}
-                () = play(source, &queue, shared) => {}
+                () = play(tap, &queue, shared) => {}
             }
         });
         tracing::debug!("camera sound stopped");
     }
 
-    /// Plays until the camera turns out to have no sound that can be played; connects again
-    /// when the session drops.
-    async fn play(source: &SourceOptions, queue: &BlockQueue, shared: &Shared) {
+    /// Plays what the camera's sessions put on the tap, across reconnects, until the camera
+    /// is gone.
+    async fn play(tap: &AudioTap, queue: &BlockQueue, shared: &Shared) {
+        let mut state = tap.state();
+        let mut packets = tap.listen();
+        let mut converter: Option<(rtspcam_pipeline::AudioInfo, Converter)> = None;
+        let mut heard = false;
         loop {
+            let now = state.borrow_and_update().clone();
             shared.level.store(0, Ordering::Relaxed);
-            match session(source, queue, shared).await {
-                Ok(()) => shared.set(SoundState::Failed {
-                    text: "The camera stopped the sound. Trying again...".to_owned(),
-                    retrying: true,
-                }),
-                Err(AudioSourceError::Rtsp(e)) => {
-                    tracing::debug!(error = %e, "camera sound: session failed");
-                    shared.set(SoundState::Failed {
-                        text: format!("No sound: {e}. Trying again..."),
-                        retrying: true,
-                    });
-                }
-                Err(e) => {
-                    tracing::info!(error = %e, "camera sound: not available");
-                    // The bar has room for a sentence; the hint goes to the log.
-                    tracing::debug!(hint = ?e.hint(), "camera sound: hint");
-                    let mut text = e.to_string();
+            shared.set(match &now {
+                TapState::Waiting => SoundState::Connecting,
+                TapState::Playing(info) => SoundState::Playing(info.to_string()),
+                TapState::Missing(why) => {
+                    tracing::info!(%why, hint = why.hint(), "camera sound: not available");
+                    let mut text = why.to_string();
                     if let Some(first) = text.get(..1) {
                         text = first.to_uppercase() + &text[1..];
                     }
-                    shared.set(SoundState::Failed {
+                    SoundState::Failed {
                         text: format!("{text}."),
                         retrying: false,
-                    });
-                    return;
+                    }
+                }
+                TapState::Refused(error) => {
+                    tracing::info!(%error, "camera sound: the camera refused it");
+                    SoundState::Failed {
+                        text: format!("The camera would not send its sound: {error}"),
+                        retrying: false,
+                    }
+                }
+            });
+            if let TapState::Playing(info) = &now {
+                tracing::info!(format = %info, "camera sound: listening");
+                heard = false;
+            }
+            loop {
+                tokio::select! {
+                    changed = state.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    packet = packets.recv() => {
+                        let packet = match packet {
+                            Ok(packet) => packet,
+                            // Fell behind: the tap dropped the oldest sound.
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => return,
+                        };
+                        if converter.as_ref().is_none_or(|(info, _)| *info != packet.info) {
+                            let info = packet.info;
+                            match Converter::new(info.sample_rate, usize::from(info.channels)) {
+                                Ok(c) => converter = Some((info, c)),
+                                Err(e) => {
+                                    tracing::warn!(format = %info, error = %e, "camera sound: can't convert");
+                                    shared.set(SoundState::Failed {
+                                        text: format!("Can't play this camera's sound ({info}): {e}"),
+                                        retrying: false,
+                                    });
+                                    converter = None;
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some((_, converter)) = converter.as_mut() else { continue };
+                        if !heard {
+                            heard = true;
+                            tracing::info!(samples = packet.samples.len(), "camera sound: first sound arrived");
+                        }
+                        let gain = gain(shared.volume.load(Ordering::Relaxed));
+                        let samples: Vec<f32> = packet.samples.iter().map(|s| s * gain).collect();
+                        let level = meter(Level::of_samples(&samples).peak_db);
+                        shared.level.store(level.to_bits(), Ordering::Relaxed);
+                        converter.push(&samples, |block| queue.push(block));
+                    }
                 }
             }
-            shared.level.store(0, Ordering::Relaxed);
-            tokio::time::sleep(RETRY_AFTER).await;
-        }
-    }
-
-    /// One session: `Ok` when the camera ends it.
-    async fn session(
-        source: &SourceOptions,
-        queue: &BlockQueue,
-        shared: &Shared,
-    ) -> Result<(), AudioSourceError> {
-        let mut audio = AudioSource::connect(source).await?;
-        let info = audio.info();
-        let mut converter = Converter::new(info.sample_rate, usize::from(info.channels))
-            .map_err(|e| AudioSourceError::Unsupported(format!("{info}: {e}")))?;
-        tracing::info!(format = %info, "camera sound playing");
-        shared.set(SoundState::Playing(info.to_string()));
-        let mut samples = Vec::new();
-        loop {
-            samples.clear();
-            if !audio.next_samples(&mut samples).await? {
-                return Ok(());
-            }
-            let gain = gain(shared.volume.load(Ordering::Relaxed));
-            for s in &mut samples {
-                *s *= gain;
-            }
-            let level = meter(Level::of_samples(&samples).peak_db);
-            shared.level.store(level.to_bits(), Ordering::Relaxed);
-            converter.push(&samples, |block| queue.push(block));
         }
     }
 }
@@ -251,13 +259,13 @@ mod imp {
 mod imp {
     use std::sync::Arc;
 
-    use rtspcam_pipeline::SourceOptions;
+    use rtspcam_pipeline::AudioTap;
 
     use super::{Shared, SoundState};
 
     pub(super) fn run(
         _runtime: &tokio::runtime::Handle,
-        _source: &SourceOptions,
+        _tap: &AudioTap,
         _output: &str,
         shared: &Arc<Shared>,
         _stopped: tokio::sync::oneshot::Receiver<()>,
@@ -282,15 +290,5 @@ mod tests {
         assert_eq!(meter(-90.0), 0.0);
         assert_eq!(meter(0.0), 1.0);
         assert!((meter(-24.0) - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_changed_source_is_noticed_without_showing_the_password() {
-        let a = SourceOptions::from_url("rtsp://user:secret@cam/stream1").unwrap();
-        let b = SourceOptions::from_url("rtsp://user:secret@cam/stream2").unwrap();
-        assert_ne!(fingerprint(&a, ""), fingerprint(&b, ""));
-        assert_ne!(fingerprint(&a, ""), fingerprint(&a, "output:x"));
-        assert_eq!(fingerprint(&a, ""), fingerprint(&a.clone(), ""));
-        assert!(!fingerprint(&a, "").contains("secret"));
     }
 }

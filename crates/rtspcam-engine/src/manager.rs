@@ -36,7 +36,7 @@ use rtspcam_core::{Config, FitMode, OutputFormat};
 use rtspcam_ipc::source::PictureSignal;
 use rtspcam_pipeline::transform;
 use rtspcam_pipeline::{
-    AtomicSize, Frame, FrameBus, Pipeline, PipelineError, PipelineOptions, SourceOptions,
+    AtomicSize, AudioTap, Frame, FrameBus, Pipeline, PipelineError, PipelineOptions, SourceOptions,
     StreamState,
 };
 use rtspcam_platform::{CameraError, CameraSpec, VirtualCameraBackend};
@@ -211,6 +211,8 @@ pub(crate) struct CameraShared {
     /// The adjusted copy of the newest picture, and the last one shown (for "freeze").
     adjusted: Mutex<Adjusted>,
     bus: RwLock<Option<FrameBus>>,
+    /// Where the camera's sessions put its sound. One for the camera's whole life.
+    audio: AudioTap,
     activity: watch::Sender<Activity>,
     demand: watch::Sender<Demand>,
     vcam: Mutex<VcamState>,
@@ -233,6 +235,7 @@ impl CameraShared {
             picture: config.picture,
             adjusted: Mutex::default(),
             bus: RwLock::new(None),
+            audio: AudioTap::new(),
             activity: watch::Sender::new(Activity::Idle),
             demand: watch::Sender::new(Demand::default()),
             vcam: Mutex::new(VcamState::Pending),
@@ -587,6 +590,12 @@ impl CameraManager {
 
     pub fn status(&self, id: Uuid) -> Option<CameraStatus> {
         self.camera(id).map(|c| c.status())
+    }
+
+    /// Where stream `id`'s sound comes out while its pipeline runs (`None` if it has no
+    /// camera). A camera that is rebuilt after a settings change gets a new tap.
+    pub fn audio(&self, id: Uuid) -> Option<AudioTap> {
+        self.camera(id).map(|c| c.audio.clone())
     }
 
     /// Opens a preview of stream `id` (`None` if it has no camera, for example it is disabled).
@@ -964,13 +973,14 @@ async fn supervise(
     mut paused: watch::Receiver<bool>,
     idle_grace: Duration,
 ) {
-    let source = match source {
+    let mut source = match source {
         Ok(s) => s,
         Err(e) => {
             camera.set_activity(Activity::Invalid(e.to_string()));
             return;
         }
     };
+    source.audio = Some(camera.audio.clone());
     let handle = Handle::current();
     let mut demand = camera.demand.subscribe();
     let mut status: Option<watch::Receiver<StreamState>> = None;

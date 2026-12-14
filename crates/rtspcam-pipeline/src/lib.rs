@@ -2,7 +2,7 @@
 //! per-camera latest-frame bus.
 //!
 //! - [`pipeline`]: a running stream: ingest, decode thread, reconnects and status.
-//! - [`audio`]: a camera's sound, from an audio-only session of its own.
+//! - [`audio`]: a camera's sound, taken from its video session and handed to listeners.
 //! - [`source`]: connects to an RTSP server and yields encoded video frames.
 //! - [`decode`]: the OpenH264 decoder and the hook for the platform's own decoders.
 //! - [`frame`]: decoded NV12 pictures.
@@ -27,7 +27,7 @@ pub mod source;
 pub mod status;
 pub mod transform;
 
-pub use audio::{AudioCodec, AudioInfo, AudioSource, AudioSourceError};
+pub use audio::{AudioCodec, AudioInfo, AudioPacket, AudioTap, NoSound, TapState};
 pub use bus::{FrameBus, FrameReceiver};
 pub use error::{ErrorKind, PipelineError};
 pub use frame::{AtomicSize, Frame};

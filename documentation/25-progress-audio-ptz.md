@@ -31,12 +31,9 @@ stream dialog, which is already as tall as the smallest window.
 
 ## 3. Sound
 
-- **A session of its own** (`rtspcam_pipeline::audio`, `AudioSource`): an audio-only RTSP
-  session (DESCRIBE, SETUP of the first audio track that can be decoded, PLAY), separate
-  from the video's. The video path and the virtual cameras are untouched, and the camera is
-  only asked for sound while somebody listens. The price is a second connection to the
-  camera while the sound is on, and no lip sync (both are live, a fraction of a second
-  apart at most).
+- **On the video session** (`rtspcam_pipeline::audio`, `AudioTap`): superseded design, see
+  the follow-up at the end. The sound first had an audio-only session of its own; it now
+  rides on the camera's video session.
 - **Formats:** G.711 A-law and µ-law and uncompressed 16-bit (`AudioCodec`), decoded here.
   AAC and the others need a decoder library; the bar says "The camera's sound format (AAC)
   can't be played yet". A camera with no audio track says "This camera sends no sound".
@@ -127,3 +124,31 @@ camera, so the cause is still open. To find it:
 An idea not yet tested: the camera may limit how many RTSP sessions it serves at once, and the
 sound session is one more on top of the video. If the logs point that way, the sound should
 ride on the video session the app already has instead of a session of its own.
+
+## Follow-up: the sound rides on the video session (2026-12-14)
+
+The log from the real Tapo camera showed the second session being dropped at PLAY both with
+the audio stream alone and with video and audio together, a few milliseconds after the
+request, while the app's own video session on the same camera played. That is the
+single-session behaviour already written down in
+[manual/02 §2.5](manual/02-enhancement-report.md) and [06 §5](06-checkpoint-2026-10-09.md):
+the camera rejects a second session with `EOF while expecting response to PLAY`.
+
+So the sound no longer has a session of its own:
+
+- `SourceOptions::audio` takes an `AudioTap`. With one, `RtspSource` also sets up the first
+  audio stream it can decode and, while somebody listens, decodes each audio frame and sends
+  it to the tap. Without listeners the audio frames are dropped undecoded.
+- The engine gives every camera one tap for its whole life (`CameraManager::audio`), so it
+  survives reconnects. The UI's `Listener` plays from the tap and follows its `TapState`
+  (waiting, playing, no sound, refused).
+- **Fallback:** if a camera fails at the audio SETUP or at PLAY with the audio stream set
+  up, the source connects again for the picture alone, the tap reports `Refused` with the
+  camera's error, and the camera is not asked for sound again for 10 minutes (and then only
+  when its session is being opened anyway). The picture never depends on the sound.
+- `AudioSource` (the separate session, and the "sound with video" retry of PR #27) is gone.
+
+Cost: about 64 kbit/s more on the video connection for cameras with G.711 sound, whether or
+not anybody listens. Not checked on the real camera yet; the simulated cases were a normal
+camera (plays), one that hangs up at PLAY when audio is set up (picture stays, bar says why)
+and one without sound.

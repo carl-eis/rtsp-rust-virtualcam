@@ -10,14 +10,13 @@ use std::time::Instant;
 
 use rtspcam_core::CameraControls;
 use rtspcam_core::config::StreamConfig;
-use rtspcam_pipeline::SourceOptions;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
 use uuid::Uuid;
 
 use super::app::App;
 use super::generated::CamControls;
 use super::ptz::{Command, Key, Mover, PtzState};
-use super::sound::{Listener, SoundState, fingerprint};
+use super::sound::{Listener, SoundState};
 
 /// The `CamControls.sound-state` values.
 const SOUND_OFF: i32 = 0;
@@ -346,22 +345,24 @@ fn sync_sound(app: &App, g: &CamControls<'_>, shown: Option<Uuid>) {
     // Who should be heard now.
     let playing = target
         .filter(|s| !muted && s.controls.sound)
-        .and_then(|s| Some((SourceOptions::from_stream(&s).ok()?, s)));
+        .and_then(|s| Some((app.core.audio(s.id)?, s)));
     {
         let mut listener = c.listener.borrow_mut();
-        let key = playing
-            .as_ref()
-            .map(|(source, s)| (s.id, fingerprint(source, &output)));
-        let current = listener.as_ref().map(|l| (l.id, l.source.clone()));
-        if current != key {
+        // The same camera, the same tap (a rebuilt camera has a new one) and the same output.
+        let unchanged = match (listener.as_ref(), playing.as_ref()) {
+            (None, None) => true,
+            (Some(l), Some((tap, s))) => l.id == s.id && l.tap.same(tap) && l.output == output,
+            _ => false,
+        };
+        if !unchanged {
             // Stop the old one before the new one connects.
             listener.take();
-            if let (Some((source, s)), Some(runtime)) = (playing.as_ref(), app.core.runtime()) {
-                tracing::debug!(camera = %s.name, "camera sound: connecting");
+            if let (Some((tap, s)), Some(runtime)) = (playing.as_ref(), app.core.runtime()) {
+                tracing::info!(camera = %s.name, "camera sound: on");
                 *listener = Some(Listener::start(
                     runtime,
                     s.id,
-                    source.clone(),
+                    tap.clone(),
                     &output,
                     s.controls.volume,
                 ));
