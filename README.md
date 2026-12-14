@@ -40,7 +40,7 @@ app that was already open so it sees the new camera.
 
 ## Status
 
-Early development; version 1.11.0.
+Early development; version 1.11.1.
 
 | | Windows 11 | Linux | macOS |
 |---|---|---|---|
