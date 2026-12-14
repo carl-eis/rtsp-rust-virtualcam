@@ -316,7 +316,7 @@ impl RtspSource {
     }
 }
 
-fn pick_video_stream(
+pub(crate) fn pick_video_stream(
     streams: &[retina::client::Stream],
 ) -> Result<(usize, VideoCodec), PipelineError> {
     let mut unsupported = None;
@@ -366,7 +366,7 @@ fn h265_has_irap(data: &[u8]) -> bool {
     })
 }
 
-fn host_port(url: &Url) -> String {
+pub(crate) fn host_port(url: &Url) -> String {
     match (url.host_str(), url.port()) {
         (Some(h), Some(p)) => format!("{h}:{p}"),
         (Some(h), None) => h.to_owned(),
