@@ -6416,6 +6416,7 @@ version = "1.9.0"
 dependencies = [
  "anyhow",
  "rfd",
+ "rtspcam-audio",
  "rtspcam-core",
  "rtspcam-discord",
  "rtspcam-engine",

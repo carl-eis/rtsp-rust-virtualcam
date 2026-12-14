@@ -87,6 +87,9 @@ pub struct AppSettings {
     /// How the window's Motion view switches between cameras.
     #[serde(skip_serializing_if = "MotionSettings::is_default")]
     pub motion: MotionSettings,
+    /// Playing the cameras' sound in the window.
+    #[serde(skip_serializing_if = "SoundSettings::is_default")]
+    pub sound: SoundSettings,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -100,6 +103,7 @@ impl Default for AppSettings {
             theme: Theme::System,
             hardware_decoding: true,
             motion: MotionSettings::default(),
+            sound: SoundSettings::default(),
             extra: Map::new(),
         }
     }
@@ -130,6 +134,82 @@ impl Default for MotionSettings {
         Self {
             hold_seconds: 10,
             min_seconds: 3,
+        }
+    }
+}
+
+/// How the window plays the sound of the camera on show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    /// The output device: empty for the system's default, or an `output:` id from
+    /// `rtspcam-audio`.
+    pub output: String,
+    /// Sound is off when the app opens, until it is turned on.
+    pub start_muted: bool,
+    /// In the Motion view the sound goes with the picture when the view switches camera.
+    /// Off: it stays on the camera it was turned on for.
+    pub follow_motion: bool,
+}
+
+impl SoundSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            output: String::new(),
+            start_muted: true,
+            follow_motion: true,
+        }
+    }
+}
+
+/// The controls on a camera's picture in the window: its sound, and moving it over ONVIF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraControls {
+    /// Offer the camera's sound (the volume control on the picture).
+    pub sound: bool,
+    /// Volume, 0 to 100, as last set on the picture.
+    pub volume: u8,
+    /// Look for pan and tilt over ONVIF and show the controls if the camera has them.
+    pub ptz: bool,
+    /// The camera's ONVIF port. `None`: try the usual ones ([`Self::USUAL_ONVIF_PORTS`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onvif_port: Option<u16>,
+    /// How fast the arrows move the camera, 1 to 10.
+    pub speed: u8,
+    /// For cameras mounted upside down: the arrows go the other way.
+    pub swap_pan: bool,
+    pub swap_tilt: bool,
+}
+
+impl CameraControls {
+    pub const MAX_SPEED: u8 = 10;
+    pub const MAX_VOLUME: u8 = 100;
+    /// Where cameras usually serve ONVIF: 2020 (TP-Link Tapo), 80, 8000 (Hikvision, Reolink),
+    /// 8899 (many small cameras).
+    pub const USUAL_ONVIF_PORTS: [u16; 4] = [2020, 80, 8000, 8899];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for CameraControls {
+    fn default() -> Self {
+        Self {
+            sound: true,
+            volume: 70,
+            ptz: true,
+            onvif_port: None,
+            speed: 5,
+            swap_pan: false,
+            swap_tilt: false,
         }
     }
 }
@@ -191,6 +271,9 @@ pub struct StreamConfig {
     /// touch the stream or its virtual camera (see [`StreamConfig::same_camera`]).
     #[serde(skip_serializing_if = "MotionWatch::is_default")]
     pub motion: MotionWatch,
+    /// Sound and pan/tilt on the picture. Window-only, like [`motion`](Self::motion).
+    #[serde(skip_serializing_if = "CameraControls::is_default")]
+    pub controls: CameraControls,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -214,6 +297,7 @@ impl Default for StreamConfig {
             picture: Picture::default(),
             on_demand: true,
             motion: MotionWatch::default(),
+            controls: CameraControls::default(),
             extra: Map::new(),
         }
     }
@@ -221,10 +305,12 @@ impl Default for StreamConfig {
 
 impl StreamConfig {
     /// Whether `other` makes the same camera: equal in everything but the window-only
-    /// settings ([`motion`](Self::motion)), so the stream needn't restart.
+    /// settings ([`motion`](Self::motion) and [`controls`](Self::controls)), so the stream
+    /// needn't restart.
     pub fn same_camera(&self, other: &Self) -> bool {
         Self {
             motion: other.motion,
+            controls: other.controls,
             ..self.clone()
         } == *other
     }
@@ -531,6 +617,36 @@ mod tests {
                 min_seconds: 3
             }
         );
+    }
+
+    #[test]
+    fn controls_are_window_only_and_left_out_when_default() {
+        let a = StreamConfig::new("cam", "192.168.1.50");
+        let mut b = a.clone();
+        b.controls.onvif_port = Some(2020);
+        b.controls.volume = 30;
+        assert!(a.same_camera(&b) && b.same_camera(&a));
+
+        let json = serde_json::to_value(&a).unwrap();
+        assert!(json.get("controls").is_none());
+        let json = serde_json::to_value(AppSettings::default()).unwrap();
+        assert!(json.get("sound").is_none());
+
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(json["controls"]["onvif_port"], 2020);
+        let read: StreamConfig =
+            serde_json::from_value(json!({ "host": "cam", "controls": { "swap_pan": true } }))
+                .unwrap();
+        assert_eq!(
+            read.controls,
+            CameraControls {
+                swap_pan: true,
+                ..CameraControls::default()
+            }
+        );
+        let read: AppSettings =
+            serde_json::from_value(json!({ "sound": { "start_muted": false } })).unwrap();
+        assert!(!read.sound.start_muted && read.sound.follow_motion);
     }
 
     #[test]

@@ -4,7 +4,7 @@ The entry point for the documentation folder. Start here, read the documents mar
 **current** for the state of the project, and use the jump tables to go straight to a topic.
 Section numbers (§) refer to the headings inside each document.
 
-## 1. Where the project stands (as of 2026-12-13, v1.9.0)
+## 1. Where the project stands (as of 2026-12-14, v1.9.0)
 
 - **Windows:** plan phases 0–7 are built. Phase 8's performance part is built
   ([14](14-progress-phase-8.md), merged in PR #8): D3D11 hardware decoding with a
@@ -35,6 +35,10 @@ Section numbers (§) refer to the headings inside each document.
 - **Motion view and full screen** ([24](24-progress-motion-mode.md), 2026-12-13): a third
   view that switches to the watched camera that moves (motion found in the app by comparing
   pictures), and full screen for every view.
+- **Camera sound and pan/tilt** ([25](25-progress-audio-ptz.md), 2026-12-14): a bar on the
+  picture in the Single and Motion views plays the camera's sound (G.711, from an audio-only
+  RTSP session) and a round pad moves cameras over ONVIF PTZ, with saved positions. Checked
+  on Linux against a test stream and a fake ONVIF camera; not yet on a real camera.
 - **Discord Tab** (`feat/audio-tab`, [19](19-discord-tab-plan.md)): a Discord voice bot in a
   second tab. Phases D0–D4 ([20](20-progress-discord-tab.md)) and D5, D6, D8
   ([21](21-progress-discord-tab-d5-d8.md)) are built, 2026-10-12: send a device's sound, hear
@@ -72,6 +76,7 @@ Section numbers (§) refer to the headings inside each document.
 | 22 | [22-progress-issues-20-21.md](22-progress-issues-20-21.md) | Progress | Issues #20, #21 (17 §3.1, §3.3) | **Current** drift in `StreamStats`, latency cap (skip, then resync at a key frame), `MEError` when a sample can't be sent |
 | 23 | [23-progress-ui-redesign.md](23-progress-ui-redesign.md) | Progress | Main window redesign, grid view, app icon | **Current** look of the main window (`theme.slint`), the camera rail, single and grid views, one preview worker for many streams, the icon embedded in the exe and its CI check |
 | 24 | [24-progress-motion-mode.md](24-progress-motion-mode.md) | Progress | Motion view, full screen | **Current** Motion view: per-camera watch and sensitivity, detection in the preview worker, switching rules, the settings; full screen in every view |
+| 25 | [25-progress-audio-ptz.md](25-progress-audio-ptz.md) | Progress | Camera sound, ONVIF pan/tilt, the controls on the picture | **Current** controls overlay: the audio-only session and what it decodes, `PtzCamera`, the `controls` and `sound` settings, what was checked and what needs a real camera |
 
 ### Which documents are current
 

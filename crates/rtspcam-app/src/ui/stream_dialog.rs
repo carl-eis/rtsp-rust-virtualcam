@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use rtspcam_core::CameraControls;
 use rtspcam_core::config::{BRAND_TEMPLATES, Picture, StreamConfig, find_template};
 use rtspcam_engine::form::{
     FIT_LABELS, FPS_LABELS, RESOLUTION_LABELS, StreamForm, TRANSPORT_LABELS, describe_errors,
@@ -15,7 +16,7 @@ use slint::{ComponentHandle as _, Image, ModelRc, SharedString, Timer, TimerMode
 
 use super::app::{App, with_app};
 use super::generated::StreamDialog;
-use super::{picture_dialog, preview};
+use super::{controls_dialog, picture_dialog, preview};
 
 /// Adding a new stream or changing an existing one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub(crate) struct State {
     base: StreamConfig,
     others: Vec<StreamConfig>,
     picture: Picture,
+    /// Sound and pan/tilt, edited in their own dialog.
+    controls: CameraControls,
     on_done: Option<OnDone>,
     /// Counts the seconds of a running connection test.
     test_timer: Option<Timer>,
@@ -102,6 +105,7 @@ pub(crate) fn open(
 
     *app.stream_dialog.borrow_mut() = Some(State {
         picture: base.picture,
+        controls: base.controls,
         base,
         others,
         on_done: Some(on_done),
@@ -126,7 +130,11 @@ fn set_fields(d: &StreamDialog<'_>, form: &StreamForm) {
 fn form(app: &App) -> Option<StreamForm> {
     let ui = app.ui()?;
     let d = ui.global::<StreamDialog>();
-    let picture = app.stream_dialog.borrow().as_ref()?.picture;
+    let (picture, controls) = {
+        let state = app.stream_dialog.borrow();
+        let state = state.as_ref()?;
+        (state.picture, state.controls)
+    };
     let index = |i: i32| usize::try_from(i).unwrap_or(0);
     Some(StreamForm {
         name: d.get_name().into(),
@@ -144,6 +152,7 @@ fn form(app: &App) -> Option<StreamForm> {
         enabled: d.get_enabled(),
         motion: d.get_motion(),
         sensitivity: d.get_sensitivity().round().clamp(1.0, 100.0) as u8,
+        controls,
     })
 }
 
@@ -250,6 +259,32 @@ pub(crate) fn connect(app: &Rc<App>) {
             Box::new(|app, picture| {
                 if let Some(state) = app.stream_dialog.borrow_mut().as_mut() {
                     state.picture = picture;
+                }
+                revalidate(app);
+            }),
+        );
+    });
+
+    let me = Rc::downgrade(app);
+    d.on_controls(move || {
+        let Some(app) = me.upgrade() else { return };
+        let Some(current) = app.stream_dialog.borrow().as_ref().map(|s| s.controls) else {
+            return;
+        };
+        // The test in that dialog asks the camera as the form describes it now.
+        let Some(form) = form(&app) else { return };
+        let camera = controls_dialog::Camera {
+            host: form.host.trim().to_owned(),
+            username: form.username.trim().to_owned(),
+            password: form.password,
+        };
+        controls_dialog::open(
+            &app,
+            current,
+            camera,
+            Box::new(|app, controls| {
+                if let Some(state) = app.stream_dialog.borrow_mut().as_mut() {
+                    state.controls = controls;
                 }
                 revalidate(app);
             }),

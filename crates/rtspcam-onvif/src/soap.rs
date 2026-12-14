@@ -20,6 +20,7 @@ const MAX_REPLY: usize = 4 * 1024 * 1024;
 const NS_DEVICE: &str = "http://www.onvif.org/ver10/device/wsdl";
 const NS_MEDIA: &str = "http://www.onvif.org/ver10/media/wsdl";
 const NS_SCHEMA: &str = "http://www.onvif.org/ver10/schema";
+pub(crate) const NS_PTZ: &str = "http://www.onvif.org/ver20/ptz/wsdl";
 
 /// Escapes text for an XML element.
 pub(crate) fn escape(text: &str) -> String {
@@ -55,7 +56,7 @@ pub(crate) fn envelope(body: &str, auth: Option<(&str, &str, i64)>) -> String {
         .map(|(u, p, off)| security_header(u, p, off))
         .unwrap_or_default();
     format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tds=\"{NS_DEVICE}\" xmlns:trt=\"{NS_MEDIA}\" xmlns:tt=\"{NS_SCHEMA}\">{header}<s:Body>{body}</s:Body></s:Envelope>"
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:tds=\"{NS_DEVICE}\" xmlns:trt=\"{NS_MEDIA}\" xmlns:tptz=\"{NS_PTZ}\" xmlns:tt=\"{NS_SCHEMA}\">{header}<s:Body>{body}</s:Body></s:Envelope>"
     )
 }
 

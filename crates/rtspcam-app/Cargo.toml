@@ -11,14 +11,17 @@ name = "rtspcam"
 path = "src/main.rs"
 
 [features]
-default = ["discord"]
+default = ["discord", "sound"]
 # The Discord tab (documentation/19). Without it: a camera-only build with no Discord or audio
 # libraries, and the tab only says so.
 discord = ["dep:rtspcam-discord"]
+# Playing the cameras' sound in the window. Without it the volume control says so.
+sound = ["dep:rtspcam-audio"]
 
 [dependencies]
 anyhow.workspace = true
 rfd = "0.17"
+rtspcam-audio = { workspace = true, optional = true }
 rtspcam-core = { workspace = true, default-features = true }
 rtspcam-discord = { workspace = true, optional = true }
 rtspcam-engine.workspace = true

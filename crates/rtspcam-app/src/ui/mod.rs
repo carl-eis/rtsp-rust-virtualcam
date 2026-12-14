@@ -7,6 +7,8 @@
 //! scans, preview pictures) runs elsewhere and comes back with `slint::invoke_from_event_loop`.
 
 mod app;
+mod controls;
+mod controls_dialog;
 mod core;
 #[cfg(feature = "discord")]
 mod discord_tab;
@@ -16,7 +18,9 @@ mod message;
 mod motion;
 mod picture_dialog;
 mod preview;
+mod ptz;
 mod settings_dialog;
+mod sound;
 mod stream_dialog;
 
 /// The Rust API generated from `ui/app.slint`.
