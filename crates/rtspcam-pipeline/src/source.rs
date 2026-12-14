@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use retina::client::{Demuxed, PlayOptions, SessionOptions, SetupOptions};
+use retina::client::{Demuxed, InitialTimestampPolicy, PlayOptions, SessionOptions, SetupOptions};
 use retina::codec::{CodecItem, FrameFormat, ParametersRef, VideoParametersCodec};
 use rtspcam_core::config::parse_stream_url;
 use rtspcam_core::{StreamConfig, Transport};
@@ -324,8 +324,15 @@ impl RtspSource {
                 .inspect_err(|e| tracing::warn!(%camera, step = "SETUP sound", error = %e, "sound setup failed"))
                 .map_err(|e| (PipelineError::from(e), true))?;
         }
+        // Each stream's time starts at its first packet, as it does for a session with the
+        // video alone. retina's default for two streams is to start from the `rtptime` the
+        // camera gives in its PLAY answer, to keep them in step. Cameras get that value wrong
+        // or leave it out: the picture's times then come out late or negative, the latency
+        // cap takes the stream for lagging and keeps skipping pictures, or PLAY fails. The
+        // sound is played as it arrives, so nothing here needs the streams in step.
+        let play = PlayOptions::default().initial_timestamp(InitialTimestampPolicy::Ignore);
         let demuxed = session
-            .play(PlayOptions::default())
+            .play(play)
             .await
             .inspect_err(|e| {
                 if with_sound {

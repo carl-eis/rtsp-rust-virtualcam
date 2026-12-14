@@ -152,3 +152,15 @@ Cost: about 64 kbit/s more on the video connection for cameras with G.711 sound,
 not anybody listens. Not checked on the real camera yet; the simulated cases were a normal
 camera (plays), one that hangs up at PLAY when audio is set up (picture stays, bar says why)
 and one without sound.
+
+### The picture lagged once the session carried sound (2026-12-14)
+
+With two streams set up, retina's default (`InitialTimestampPolicy::Default`) starts each
+stream's time from the `rtptime` in the camera's PLAY answer instead of from its first packet,
+and fails PLAY when a stream has none. A camera whose `rtptime` is ahead of the packets it
+sends makes the picture's times negative (clamped to 0 in `RtspSource::next_frame`), so the
+latency cap sees the lag grow and skips to the next key frame every second: a jerky, slow
+picture. Reproduced with a proxy that rewrites the PLAY answer (15 resyncs in 14 s, 0 after).
+`RtspSource` now plays with `InitialTimestampPolicy::Ignore`, the same timing a video-only
+session has. Whether this is what the real Tapo camera did is not confirmed; "too far behind
+live; skipping to the next key frame" in the Logs tab is the sign of it.
