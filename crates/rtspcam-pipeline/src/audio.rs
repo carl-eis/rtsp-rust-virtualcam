@@ -55,8 +55,10 @@ impl AudioCodec {
             Self::Pcma => out.extend(data.iter().map(|b| f32::from(alaw(*b)) / 32768.0)),
             Self::Pcmu => out.extend(data.iter().map(|b| f32::from(ulaw(*b)) / 32768.0)),
             Self::L16 => out.extend(
-                data.chunks_exact(2)
-                    .map(|s| f32::from(i16::from_be_bytes([s[0], s[1]])) / 32768.0),
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| f32::from(i16::from_be_bytes(*s)) / 32768.0),
             ),
         }
     }
