@@ -1,30 +1,25 @@
-//! A camera's sound: a second, audio-only RTSP session that yields decoded samples.
+//! A camera's sound. It rides on the camera's video session ([`RtspSource`]) instead of a
+//! session of its own: the source also sets up the audio stream and hands the decoded sound
+//! to an [`AudioTap`], which whoever plays it listens to.
 //!
-//! The sound has a session of its own instead of riding along with the video, so the video
-//! path (and with it the virtual cameras) is untouched, and the camera is only asked for
-//! sound while somebody listens. The price is one more connection to the camera while the
-//! sound plays.
-//!
-//! Some cameras (Tapo ones among them) hang up when asked to play the sound without the
-//! picture. For those the session also takes the video stream and throws its frames away;
-//! which cameras need that is remembered for as long as the app runs.
+//! An earlier version opened a second, audio-only session per listener. Cameras that serve one
+//! session at a time (Tapo ones) hang up on that second session at PLAY, with or without the
+//! video stream in it, so the sound now shares the one connection.
+//! Should a camera refuse to play with the audio stream set up, the source connects again for
+//! the picture alone and the tap says so ([`TapState::Refused`]).
 //!
 //! G.711 (A-law and µ-law, what almost every camera sends by default) and uncompressed 16-bit
 //! sound are decoded here. AAC and the other compressed formats are not: they need a decoder
-//! library, and the error says which format the camera uses.
+//! library, and the tap says which format the camera uses.
+//!
+//! [`RtspSource`]: crate::RtspSource
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
-use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use futures::StreamExt as _;
-use retina::client::{Demuxed, PlayOptions, SessionOptions, SetupOptions};
-use retina::codec::CodecItem;
-use url::Url;
-
-use crate::error::{ErrorKind, PipelineError};
-use crate::source::{SourceOptions, host_port, pick_video_stream};
+use tokio::sync::{broadcast, watch};
 
 /// Sound formats RTSP Cam can play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,299 +129,145 @@ impl fmt::Display for AudioInfo {
 
 /// Why a camera's sound can't be played.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum AudioSourceError {
+pub enum NoSound {
     #[error("this camera sends no sound")]
     NoAudio,
     /// The camera's sound is in a format that isn't decoded (the name, in capitals).
     #[error("the camera's sound format ({0}) can't be played yet")]
     Unsupported(String),
-    #[error(transparent)]
-    Rtsp(#[from] PipelineError),
 }
 
-impl AudioSourceError {
-    /// What to try next, if there is something.
-    pub fn hint(&self) -> Option<&'static str> {
+impl NoSound {
+    /// What to try next.
+    pub fn hint(&self) -> &'static str {
         match self {
-            Self::NoAudio => Some("Check that the microphone is on in the camera's own app."),
-            Self::Unsupported(_) => Some("Set the camera's audio to G.711 if it lets you."),
-            Self::Rtsp(_) => None,
+            Self::NoAudio => "Check that the microphone is on in the camera's own app.",
+            Self::Unsupported(_) => "Set the camera's audio to G.711 if it lets you.",
         }
     }
 }
 
-impl From<retina::Error> for AudioSourceError {
-    fn from(e: retina::Error) -> Self {
-        Self::Rtsp(e.into())
+/// What a camera's session says about its sound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapState {
+    /// No session is playing (not connected yet, or connecting again).
+    Waiting,
+    /// The session carries sound in this format.
+    Playing(AudioInfo),
+    /// The camera has no sound that can be played.
+    Missing(NoSound),
+    /// The camera would not play with the audio stream set up (the error it gave), so the
+    /// session carries the picture alone.
+    Refused(String),
+}
+
+/// Some decoded sound: samples from -1 to 1, interleaved if stereo.
+#[derive(Debug, Clone)]
+pub struct AudioPacket {
+    pub info: AudioInfo,
+    pub samples: Arc<[f32]>,
+}
+
+/// Packets kept for a listener that falls behind (about a second of sound at the usual 20 to
+/// 40 ms a packet); older ones are dropped.
+const TAP_PACKETS: usize = 48;
+
+/// Where a camera's sessions put their sound, and where listeners get it. It outlives the
+/// sessions: give the same tap to each reconnect. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct AudioTap {
+    packets: broadcast::Sender<AudioPacket>,
+    state: Arc<watch::Sender<TapState>>,
+}
+
+impl Default for AudioTap {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Where a connection attempt failed: only a refusal at PLAY is worth a second try with video.
-enum Failure {
-    Before(AudioSourceError),
-    AtPlay(AudioSourceError),
-}
-
-impl Failure {
-    fn error(&self) -> &AudioSourceError {
-        match self {
-            Self::Before(e) | Self::AtPlay(e) => e,
+impl AudioTap {
+    pub fn new() -> Self {
+        Self {
+            packets: broadcast::Sender::new(TAP_PACKETS),
+            state: Arc::new(watch::Sender::new(TapState::Waiting)),
         }
     }
 
-    fn into_error(self) -> AudioSourceError {
-        match self {
-            Self::Before(e) | Self::AtPlay(e) => e,
-        }
+    /// Whether `other` is this same tap (not just one like it).
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
-}
 
-/// Cameras (host and port) that only play sound together with their video.
-static NEEDS_VIDEO: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-
-fn needs_video(camera: &str) -> bool {
-    NEEDS_VIDEO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(camera))
-}
-
-fn remember_needs_video(camera: String) {
-    NEEDS_VIDEO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashSet::new)
-        .insert(camera);
-}
-
-/// A playing RTSP session that only the sound is taken from.
-pub struct AudioSource {
-    demuxed: Pin<Box<Demuxed>>,
-    stream_index: usize,
-    info: AudioInfo,
-}
-
-impl fmt::Debug for AudioSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AudioSource")
-            .field("info", &self.info)
-            .finish_non_exhaustive()
+    pub fn state(&self) -> watch::Receiver<TapState> {
+        self.state.subscribe()
     }
-}
 
-impl AudioSource {
-    /// Connects and starts playing the first audio stream that can be decoded.
-    ///
-    /// The sound is first asked for on its own. A camera that refuses that at PLAY is asked
-    /// again together with its video, and from then on straight away.
-    pub async fn connect(opts: &SourceOptions) -> Result<Self, AudioSourceError> {
-        let camera = host_port(&opts.url);
-        if !needs_video(&camera) {
-            let first = match Self::connect_once(opts, false).await {
-                Ok(source) => return Ok(source),
-                Err(e) => e,
-            };
-            if !matches!(&first, Failure::AtPlay(_)) {
-                return Err(first.into_error());
+    /// The sound from now on.
+    pub fn listen(&self) -> broadcast::Receiver<AudioPacket> {
+        self.packets.subscribe()
+    }
+
+    /// Whether anybody listens; without listeners the sound isn't even decoded.
+    pub(crate) fn has_listeners(&self) -> bool {
+        self.packets.receiver_count() > 0
+    }
+
+    pub(crate) fn set(&self, state: TapState) {
+        self.state.send_if_modified(|current| {
+            let changed = *current != state;
+            if changed {
+                *current = state;
             }
-            tracing::info!(
-                %camera,
-                error = %first.error(),
-                "the camera refused sound on its own, asking for sound with the video"
-            );
-            return match Self::connect_once(opts, true).await {
-                Ok(source) => {
-                    remember_needs_video(camera);
-                    Ok(source)
-                }
-                Err(second) => {
-                    tracing::warn!(%camera, error = %second.error(), "sound with the video failed too");
-                    Err(first.into_error())
-                }
-            };
-        }
-        Self::connect_once(opts, true)
-            .await
-            .map_err(Failure::into_error)
+            changed
+        });
     }
 
-    async fn connect_once(opts: &SourceOptions, with_video: bool) -> Result<Self, Failure> {
-        tokio::time::timeout(opts.connect_timeout, Self::connect_inner(opts, with_video))
-            .await
-            .map_err(|_| {
-                Failure::Before(
-                    PipelineError::new(
-                        ErrorKind::Timeout,
-                        format!(
-                            "no answer from the camera within {} s",
-                            opts.connect_timeout.as_secs()
-                        ),
-                    )
-                    .into(),
-                )
-            })?
-    }
-
-    async fn connect_inner(opts: &SourceOptions, with_video: bool) -> Result<Self, Failure> {
-        let camera = host_port(&opts.url);
-        let attempt = if with_video {
-            "sound with video"
-        } else {
-            "sound only"
-        };
-        let started = std::time::Instant::now();
-        // Every step is logged with retina's own error text, which names the connection
-        // and the request; the app's message keeps only the summary.
-        let step = |name: &'static str| {
-            let camera = camera.clone();
-            move |e: &retina::Error| {
-                tracing::warn!(
-                    %camera,
-                    attempt,
-                    step = name,
-                    after_ms = started.elapsed().as_millis(),
-                    error = %e,
-                    "sound connection failed"
-                );
-            }
-        };
-        tracing::info!(
-            %camera,
-            attempt,
-            url = %opts.url,
-            transport = ?opts.transport,
-            with_credentials = opts.credentials.is_some(),
-            "sound connection: DESCRIBE"
-        );
-        let before = |e: retina::Error| Failure::Before(e.into());
-        let session_opts = SessionOptions::default()
-            .creds(
-                opts.credentials
-                    .as_ref()
-                    .map(|c| retina::client::Credentials {
-                        username: c.username.clone(),
-                        password: c.password.to_string(),
-                    }),
-            )
-            .user_agent(format!("RTSP Cam/{}", env!("CARGO_PKG_VERSION")));
-        let mut session = retina::client::Session::describe(opts.url.clone(), session_opts)
-            .await
-            .inspect_err(step("DESCRIBE"))
-            .map_err(before)?;
-        tracing::info!(
-            %camera,
-            attempt,
-            server = ?session.tool(),
-            after_ms = started.elapsed().as_millis(),
-            "sound connection: the camera described {} stream(s)",
-            session.streams().len()
-        );
-        for (i, s) in session.streams().iter().enumerate() {
-            tracing::info!(
-                %camera,
-                stream = i,
-                media = s.media(),
-                encoding = s.encoding_name(),
-                payload_type = s.rtp_payload_type(),
-                clock_rate = s.clock_rate_hz(),
-                channels = ?s.channels(),
-                control = ?s.control().map(Url::as_str),
-                "sound connection: stream"
-            );
-        }
-        tracing::info!(
-            %camera,
-            "sound connection: SDP\n{}",
-            String::from_utf8_lossy(session.sdp()).trim_end()
-        );
-        let (stream_index, info) = pick_audio_stream(session.streams().iter().map(|s| {
-            (
-                s.media(),
-                s.encoding_name(),
-                s.clock_rate_hz(),
-                s.channels().map(u16::from),
-            )
-        }))
-        .inspect_err(|e| tracing::warn!(%camera, attempt, error = %e, "no usable sound stream"))
-        .map_err(Failure::Before)?;
-        tracing::info!(%camera, attempt, stream = stream_index, format = %info, "sound connection: picked the sound stream");
-        let transport = || match opts.transport {
-            rtspcam_core::Transport::Tcp => retina::client::Transport::Tcp(Default::default()),
-            rtspcam_core::Transport::Udp => retina::client::Transport::Udp(Default::default()),
-        };
-        if with_video {
-            let (video_index, _) = pick_video_stream(session.streams())
-                .map_err(|e| Failure::Before(AudioSourceError::Rtsp(e)))?;
-            tracing::info!(%camera, attempt, stream = video_index, "sound connection: SETUP video");
-            session
-                .setup(video_index, SetupOptions::default().transport(transport()))
-                .await
-                .inspect_err(step("SETUP video"))
-                .map_err(before)?;
-        }
-        tracing::info!(%camera, attempt, stream = stream_index, "sound connection: SETUP sound");
-        session
-            .setup(stream_index, SetupOptions::default().transport(transport()))
-            .await
-            .inspect_err(step("SETUP sound"))
-            .map_err(before)?;
-        tracing::info!(
-            %camera,
-            attempt,
-            after_ms = started.elapsed().as_millis(),
-            "sound connection: PLAY"
-        );
-        let demuxed = session
-            .play(PlayOptions::default())
-            .await
-            .inspect_err(step("PLAY"))
-            .map_err(|e| Failure::AtPlay(e.into()))?
-            .demuxed()
-            .inspect_err(step("reading the streams"))
-            .map_err(before)?;
-        tracing::info!(
-            %camera,
-            attempt,
-            after_ms = started.elapsed().as_millis(),
-            "sound connection: playing"
-        );
-        Ok(Self {
-            demuxed: Box::pin(demuxed),
-            stream_index,
+    pub(crate) fn send(&self, info: AudioInfo, data: &[u8]) {
+        let mut samples = Vec::with_capacity(data.len());
+        info.codec.decode(data, &mut samples);
+        // An error only means the last listener just left.
+        let _ = self.packets.send(AudioPacket {
             info,
-        })
+            samples: samples.into(),
+        });
     }
+}
 
-    pub fn info(&self) -> AudioInfo {
-        self.info
-    }
+/// How long a camera that refused to play with its audio stream set up is not asked again.
+/// It is only asked again when its session is being opened anyway.
+const REFUSAL_LASTS: Duration = Duration::from_secs(10 * 60);
 
-    /// Waits for the next packet of sound and adds its samples (from -1 to 1, interleaved if
-    /// stereo) to `out`. `Ok(false)` means the camera ended the session.
-    pub async fn next_samples(&mut self, out: &mut Vec<f32>) -> Result<bool, AudioSourceError> {
-        loop {
-            let item = match self.demuxed.next().await {
-                None => return Ok(false),
-                Some(item) => item?,
-            };
-            let CodecItem::AudioFrame(frame) = item else {
-                continue;
-            };
-            if frame.stream_id() != self.stream_index {
-                continue;
-            }
-            self.info.codec.decode(frame.data(), out);
-            return Ok(true);
+/// Cameras (host and port) that refused to play with the audio stream set up, and when.
+static REFUSED: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+
+/// The error `camera` gave when it last refused, while that still counts.
+pub(crate) fn refusal(camera: &str) -> Option<String> {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = refused.as_mut()?;
+    match map.get(camera) {
+        Some((when, error)) if when.elapsed() < REFUSAL_LASTS => Some(error.clone()),
+        Some(_) => {
+            map.remove(camera);
+            None
         }
+        None => None,
     }
+}
+
+pub(crate) fn remember_refusal(camera: String, error: String) {
+    REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(camera, (Instant::now(), error));
 }
 
 /// The first audio stream that can be decoded, from each stream's media, encoding name,
 /// clock rate and channel count.
-fn pick_audio_stream<'a>(
+pub(crate) fn pick_audio_stream<'a>(
     streams: impl Iterator<Item = (&'a str, &'a str, u32, Option<u16>)>,
-) -> Result<(usize, AudioInfo), AudioSourceError> {
+) -> Result<(usize, AudioInfo), NoSound> {
     let mut unsupported = None;
     for (i, (media, encoding, rate, channels)) in streams.enumerate() {
         if media != "audio" {
@@ -447,9 +288,9 @@ fn pick_audio_stream<'a>(
         }
     }
     Err(match unsupported {
-        Some("mpeg4-generic") => AudioSourceError::Unsupported("AAC".to_owned()),
-        Some(name) => AudioSourceError::Unsupported(name.to_uppercase()),
-        None => AudioSourceError::NoAudio,
+        Some("mpeg4-generic") => NoSound::Unsupported("AAC".to_owned()),
+        Some(name) => NoSound::Unsupported(name.to_uppercase()),
+        None => NoSound::NoAudio,
     })
 }
 
@@ -507,16 +348,49 @@ mod tests {
         let silent = [("video", "h264", 90_000, None)];
         assert_eq!(
             pick_audio_stream(silent.into_iter()).unwrap_err(),
-            AudioSourceError::NoAudio
+            NoSound::NoAudio
         );
         let aac = [("audio", "mpeg4-generic", 16_000, Some(1))];
         let error = pick_audio_stream(aac.into_iter()).unwrap_err();
-        assert_eq!(error, AudioSourceError::Unsupported("AAC".into()));
-        assert!(error.to_string().contains("AAC") && error.hint().is_some());
+        assert_eq!(error, NoSound::Unsupported("AAC".into()));
+        assert!(error.to_string().contains("AAC") && error.hint().contains("G.711"));
         let opus = [("audio", "opus", 48_000, Some(2))];
         assert_eq!(
             pick_audio_stream(opus.into_iter()).unwrap_err(),
-            AudioSourceError::Unsupported("OPUS".into())
+            NoSound::Unsupported("OPUS".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_tap_hands_sound_to_its_listeners() {
+        let tap = AudioTap::new();
+        let info = AudioInfo {
+            codec: AudioCodec::Pcmu,
+            sample_rate: 8000,
+            channels: 1,
+        };
+        assert!(!tap.has_listeners());
+        let mut state = tap.state();
+        assert_eq!(*state.borrow_and_update(), TapState::Waiting);
+        tap.set(TapState::Waiting);
+        assert!(!state.has_changed().unwrap(), "the same state is no change");
+        tap.set(TapState::Playing(info));
+        assert_eq!(*state.borrow_and_update(), TapState::Playing(info));
+
+        let mut listener = tap.listen();
+        assert!(tap.has_listeners());
+        tap.send(info, &[0xff, 0x80]);
+        let packet = listener.recv().await.unwrap();
+        assert_eq!(packet.samples.len(), 2);
+        assert_eq!(packet.samples[0], 0.0);
+        assert!(tap.same(&tap.clone()) && !tap.same(&AudioTap::new()));
+    }
+
+    #[test]
+    fn a_refusal_is_remembered_per_camera() {
+        assert_eq!(refusal("cam-a:554"), None);
+        remember_refusal("cam-a:554".into(), "EOF".into());
+        assert_eq!(refusal("cam-a:554").as_deref(), Some("EOF"));
+        assert_eq!(refusal("cam-b:554"), None);
     }
 }

@@ -12,6 +12,7 @@ use rtspcam_core::{StreamConfig, Transport};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::audio::{self, AudioInfo, AudioTap, TapState};
 use crate::error::{ErrorKind, PipelineError};
 
 /// Video codecs RTSP Cam can decode.
@@ -103,6 +104,9 @@ pub struct SourceOptions {
     pub transport: Transport,
     /// Limit for DESCRIBE + SETUP + PLAY together.
     pub connect_timeout: Duration,
+    /// Where the camera's sound goes. With a tap the session also sets up the audio stream
+    /// (see [`audio`](crate::audio)); without one it carries the picture alone.
+    pub audio: Option<AudioTap>,
 }
 
 impl SourceOptions {
@@ -114,6 +118,7 @@ impl SourceOptions {
             credentials: None,
             transport: Transport::Tcp,
             connect_timeout: Self::DEFAULT_CONNECT_TIMEOUT,
+            audio: None,
         }
     }
 
@@ -172,6 +177,19 @@ pub struct RtspSource {
     info: StreamInfo,
     /// H.265 only: VPS + SPS + PPS in Annex B, for key frames retina doesn't recognize.
     h265_params: Option<Vec<u8>>,
+    /// The tap the options came with.
+    tap: Option<AudioTap>,
+    /// The audio stream that was set up, and its format.
+    sound: Option<(usize, AudioInfo)>,
+}
+
+impl Drop for RtspSource {
+    fn drop(&mut self) {
+        // The session is over: listeners wait for the next one.
+        if let Some(tap) = &self.tap {
+            tap.set(TapState::Waiting);
+        }
+    }
 }
 
 impl fmt::Debug for RtspSource {
@@ -201,6 +219,41 @@ impl RtspSource {
     }
 
     async fn connect_inner(opts: &SourceOptions) -> Result<Self, PipelineError> {
+        let Some(tap) = &opts.audio else {
+            return Self::open(opts, false).await.map_err(|(e, _)| e);
+        };
+        tap.set(TapState::Waiting);
+        let camera = host_port(&opts.url);
+        if let Some(error) = audio::refusal(&camera) {
+            let source = Self::open(opts, false).await.map_err(|(e, _)| e)?;
+            tap.set(TapState::Refused(error));
+            return Ok(source);
+        }
+        match Self::open(opts, true).await {
+            Ok(source) => Ok(source),
+            // Before the audio stream came into it: not about the sound.
+            Err((e, false)) => Err(e),
+            Err((e, true)) => {
+                tracing::warn!(
+                    %camera,
+                    error = %e,
+                    "the camera would not play with its sound set up; connecting for the picture alone"
+                );
+                let source = Self::open(opts, false).await.map_err(|(e, _)| e)?;
+                // Only now is it clear that the sound was the problem.
+                audio::remember_refusal(camera, e.to_string());
+                tap.set(TapState::Refused(e.to_string()));
+                Ok(source)
+            }
+        }
+    }
+
+    /// One session. With `with_sound` the audio stream is set up too, if the camera has one
+    /// that can be played. The error says whether it came after that (`true`), so a camera
+    /// that refuses its sound can be told from one that can't be reached.
+    async fn open(opts: &SourceOptions, with_sound: bool) -> Result<Self, (PipelineError, bool)> {
+        let camera = host_port(&opts.url);
+        let early = |e: retina::Error| (PipelineError::from(e), false);
         let session_opts = SessionOptions::default()
             .creds(
                 opts.credentials
@@ -211,22 +264,77 @@ impl RtspSource {
                     }),
             )
             .user_agent(format!("RTSP Cam/{}", env!("CARGO_PKG_VERSION")));
-        let mut session = retina::client::Session::describe(opts.url.clone(), session_opts).await?;
+        let mut session = retina::client::Session::describe(opts.url.clone(), session_opts)
+            .await
+            .map_err(early)?;
 
-        let (stream_index, codec) = pick_video_stream(session.streams())?;
-        let transport = match opts.transport {
+        let (stream_index, codec) = pick_video_stream(session.streams()).map_err(|e| (e, false))?;
+        let transport = || match opts.transport {
             Transport::Tcp => retina::client::Transport::Tcp(Default::default()),
             Transport::Udp => retina::client::Transport::Udp(Default::default()),
         };
+
+        let mut sound = None;
+        if let Some(tap) = opts.audio.as_ref().filter(|_| with_sound) {
+            for (i, s) in session.streams().iter().enumerate() {
+                tracing::info!(
+                    %camera,
+                    stream = i,
+                    media = s.media(),
+                    encoding = s.encoding_name(),
+                    payload_type = s.rtp_payload_type(),
+                    clock_rate = s.clock_rate_hz(),
+                    channels = ?s.channels(),
+                    control = ?s.control().map(Url::as_str),
+                    "the camera's streams"
+                );
+            }
+            let picked = audio::pick_audio_stream(session.streams().iter().map(|s| {
+                (
+                    s.media(),
+                    s.encoding_name(),
+                    s.clock_rate_hz(),
+                    s.channels().map(u16::from),
+                )
+            }));
+            match picked {
+                Ok(found) => sound = Some(found),
+                Err(why) => {
+                    tracing::info!(%camera, %why, hint = why.hint(), "no sound from this camera");
+                    tap.set(TapState::Missing(why));
+                }
+            }
+        }
+
         session
             .setup(
                 stream_index,
                 SetupOptions::default()
-                    .transport(transport)
+                    .transport(transport())
                     .frame_format(FrameFormat::SIMPLE),
             )
-            .await?;
-        let demuxed = session.play(PlayOptions::default()).await?.demuxed()?;
+            .await
+            .map_err(early)?;
+        let with_sound = sound.is_some();
+        if let Some((index, info)) = sound {
+            tracing::info!(%camera, stream = index, format = %info, "setting up the camera's sound");
+            session
+                .setup(index, SetupOptions::default().transport(transport()))
+                .await
+                .inspect_err(|e| tracing::warn!(%camera, step = "SETUP sound", error = %e, "sound setup failed"))
+                .map_err(|e| (PipelineError::from(e), true))?;
+        }
+        let demuxed = session
+            .play(PlayOptions::default())
+            .await
+            .inspect_err(|e| {
+                if with_sound {
+                    tracing::warn!(%camera, step = "PLAY", error = %e, "play with sound failed");
+                }
+            })
+            .map_err(|e| (PipelineError::from(e), with_sound))?
+            .demuxed()
+            .map_err(|e| (PipelineError::from(e), with_sound))?;
 
         let mut source = Self {
             demuxed: Box::pin(demuxed),
@@ -239,9 +347,15 @@ impl RtspSource {
                 tool: None,
             },
             h265_params: None,
+            tap: opts.audio.clone(),
+            sound,
         };
         source.info.tool = source.demuxed.tool().map(|t| t.to_string());
         source.refresh_info();
+        if let (Some(tap), Some((_, info))) = (&source.tap, source.sound) {
+            tracing::info!(%camera, format = %info, "the session carries the camera's sound");
+            tap.set(TapState::Playing(info));
+        }
         Ok(source)
     }
 
@@ -256,8 +370,18 @@ impl RtspSource {
                 None => return Ok(None),
                 Some(item) => item?,
             };
-            let CodecItem::VideoFrame(frame) = item else {
-                continue;
+            let frame = match item {
+                CodecItem::VideoFrame(frame) => frame,
+                CodecItem::AudioFrame(frame) => {
+                    if let (Some(tap), Some((index, info))) = (&self.tap, self.sound)
+                        && frame.stream_id() == index
+                        && tap.has_listeners()
+                    {
+                        tap.send(info, frame.data());
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             if frame.stream_id() != self.stream_index {
                 continue;
