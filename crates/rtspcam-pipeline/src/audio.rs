@@ -5,19 +5,25 @@
 //! sound while somebody listens. The price is one more connection to the camera while the
 //! sound plays.
 //!
+//! Some cameras (Tapo ones among them) hang up when asked to play the sound without the
+//! picture. For those the session also takes the video stream and throws its frames away;
+//! which cameras need that is remembered for as long as the app runs.
+//!
 //! G.711 (A-law and µ-law, what almost every camera sends by default) and uncompressed 16-bit
 //! sound are decoded here. AAC and the other compressed formats are not: they need a decoder
 //! library, and the error says which format the camera uses.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Mutex;
 
 use futures::StreamExt as _;
 use retina::client::{Demuxed, PlayOptions, SessionOptions, SetupOptions};
 use retina::codec::CodecItem;
 
 use crate::error::{ErrorKind, PipelineError};
-use crate::source::SourceOptions;
+use crate::source::{SourceOptions, host_port, pick_video_stream};
 
 /// Sound formats RTSP Cam can play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,7 +160,46 @@ impl From<retina::Error> for AudioSourceError {
     }
 }
 
-/// A playing audio-only RTSP session.
+/// Where a connection attempt failed: only a refusal at PLAY is worth a second try with video.
+enum Failure {
+    Before(AudioSourceError),
+    AtPlay(AudioSourceError),
+}
+
+impl Failure {
+    fn error(&self) -> &AudioSourceError {
+        match self {
+            Self::Before(e) | Self::AtPlay(e) => e,
+        }
+    }
+
+    fn into_error(self) -> AudioSourceError {
+        match self {
+            Self::Before(e) | Self::AtPlay(e) => e,
+        }
+    }
+}
+
+/// Cameras (host and port) that only play sound together with their video.
+static NEEDS_VIDEO: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn needs_video(camera: &str) -> bool {
+    NEEDS_VIDEO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(camera))
+}
+
+fn remember_needs_video(camera: String) {
+    NEEDS_VIDEO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(camera);
+}
+
+/// A playing RTSP session that only the sound is taken from.
 pub struct AudioSource {
     demuxed: Pin<Box<Demuxed>>,
     stream_index: usize,
@@ -171,21 +216,59 @@ impl fmt::Debug for AudioSource {
 
 impl AudioSource {
     /// Connects and starts playing the first audio stream that can be decoded.
+    ///
+    /// The sound is first asked for on its own. A camera that refuses that at PLAY is asked
+    /// again together with its video, and from then on straight away.
     pub async fn connect(opts: &SourceOptions) -> Result<Self, AudioSourceError> {
-        tokio::time::timeout(opts.connect_timeout, Self::connect_inner(opts))
+        let camera = host_port(&opts.url);
+        if !needs_video(&camera) {
+            let first = match Self::connect_once(opts, false).await {
+                Ok(source) => return Ok(source),
+                Err(e) => e,
+            };
+            if !matches!(&first, Failure::AtPlay(_)) {
+                return Err(first.into_error());
+            }
+            tracing::info!(
+                %camera,
+                error = %first.error(),
+                "the camera refused sound on its own, asking for sound with the video"
+            );
+            return match Self::connect_once(opts, true).await {
+                Ok(source) => {
+                    remember_needs_video(camera);
+                    Ok(source)
+                }
+                Err(second) => {
+                    tracing::warn!(%camera, error = %second.error(), "sound with the video failed too");
+                    Err(first.into_error())
+                }
+            };
+        }
+        Self::connect_once(opts, true)
+            .await
+            .map_err(Failure::into_error)
+    }
+
+    async fn connect_once(opts: &SourceOptions, with_video: bool) -> Result<Self, Failure> {
+        tokio::time::timeout(opts.connect_timeout, Self::connect_inner(opts, with_video))
             .await
             .map_err(|_| {
-                PipelineError::new(
-                    ErrorKind::Timeout,
-                    format!(
-                        "no answer from the camera within {} s",
-                        opts.connect_timeout.as_secs()
-                    ),
+                Failure::Before(
+                    PipelineError::new(
+                        ErrorKind::Timeout,
+                        format!(
+                            "no answer from the camera within {} s",
+                            opts.connect_timeout.as_secs()
+                        ),
+                    )
+                    .into(),
                 )
             })?
     }
 
-    async fn connect_inner(opts: &SourceOptions) -> Result<Self, AudioSourceError> {
+    async fn connect_inner(opts: &SourceOptions, with_video: bool) -> Result<Self, Failure> {
+        let before = |e: retina::Error| Failure::Before(e.into());
         let session_opts = SessionOptions::default()
             .creds(
                 opts.credentials
@@ -196,7 +279,9 @@ impl AudioSource {
                     }),
             )
             .user_agent(format!("RTSP Cam/{}", env!("CARGO_PKG_VERSION")));
-        let mut session = retina::client::Session::describe(opts.url.clone(), session_opts).await?;
+        let mut session = retina::client::Session::describe(opts.url.clone(), session_opts)
+            .await
+            .map_err(before)?;
         let (stream_index, info) = pick_audio_stream(session.streams().iter().map(|s| {
             (
                 s.media(),
@@ -204,15 +289,30 @@ impl AudioSource {
                 s.clock_rate_hz(),
                 s.channels().map(u16::from),
             )
-        }))?;
-        let transport = match opts.transport {
+        }))
+        .map_err(Failure::Before)?;
+        let transport = || match opts.transport {
             rtspcam_core::Transport::Tcp => retina::client::Transport::Tcp(Default::default()),
             rtspcam_core::Transport::Udp => retina::client::Transport::Udp(Default::default()),
         };
+        if with_video {
+            let (video_index, _) = pick_video_stream(session.streams())
+                .map_err(|e| Failure::Before(AudioSourceError::Rtsp(e)))?;
+            session
+                .setup(video_index, SetupOptions::default().transport(transport()))
+                .await
+                .map_err(before)?;
+        }
         session
-            .setup(stream_index, SetupOptions::default().transport(transport))
-            .await?;
-        let demuxed = session.play(PlayOptions::default()).await?.demuxed()?;
+            .setup(stream_index, SetupOptions::default().transport(transport()))
+            .await
+            .map_err(before)?;
+        let demuxed = session
+            .play(PlayOptions::default())
+            .await
+            .map_err(|e| Failure::AtPlay(e.into()))?
+            .demuxed()
+            .map_err(before)?;
         Ok(Self {
             demuxed: Box::pin(demuxed),
             stream_index,
