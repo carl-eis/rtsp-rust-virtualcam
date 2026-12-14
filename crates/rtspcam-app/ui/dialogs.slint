@@ -2,6 +2,7 @@
 // Rust code in src/ui/), and a sheet that draws it. Validation lives in rtspcam-engine, not here.
 
 import { Button, CheckBox, ComboBox, LineEdit, Slider, SpinBox, StandardTableView } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 import { ErrorText, Label, Row, Sheet } from "common.slint";
 
 // ----- Add / Edit stream -----
@@ -43,6 +44,8 @@ export global StreamDialog {
     callback fill();
     callback brand-chosen(int);
     callback picture();
+    // Open the camera's sound and pan/tilt settings.
+    callback controls();
     callback test();
     callback ok();
     callback cancel();
@@ -221,6 +224,16 @@ export component StreamSheet inherits Sheet {
                     text: "Picture...";
                     clicked => {
                         StreamDialog.picture();
+                    }
+                }
+            }
+
+            Row {
+                label: "On the picture";
+                Button {
+                    text: "Sound and movement...";
+                    clicked => {
+                        StreamDialog.controls();
                     }
                 }
             }
@@ -604,6 +617,169 @@ export component PictureSheet inherits Sheet {
     }
 }
 
+// ----- Sound and movement: the controls on a camera's picture -----
+
+export global ControlsDialog {
+    in-out property <bool> open;
+    in-out property <bool> sound;
+    in-out property <bool> ptz;
+    // Empty: the app looks for it.
+    in-out property <string> onvif-port;
+    // 1 to 10.
+    in-out property <float> speed: 5;
+    in-out property <bool> swap-pan;
+    in-out property <bool> swap-tilt;
+    in property <bool> testing;
+    // "Pan and tilt found · 3 saved positions · no zoom", or what went wrong.
+    in property <string> test-text;
+    in property <bool> test-ok;
+    in property <string> error;
+    callback test();
+    callback ok();
+    callback cancel();
+}
+
+export component ControlsSheet inherits Sheet {
+    title: "Sound and movement";
+    panel-width: 480px;
+    cancel => {
+        ControlsDialog.cancel();
+    }
+
+    Label {
+        text: "Sound";
+        font-weight: 600;
+    }
+
+    CheckBox {
+        text: "Play this camera's sound";
+        checked <=> ControlsDialog.sound;
+    }
+
+    Label {
+        text: "Shows the volume control on the picture. The app only asks the camera for sound while it is turned on there.";
+        wrap: word-wrap;
+        font-size: 12px;
+        opacity: 0.7;
+    }
+
+    Rectangle {
+        height: 4px;
+    }
+
+    Label {
+        text: "Moving the camera (ONVIF)";
+        font-weight: 600;
+    }
+
+    CheckBox {
+        text: "Show pan and tilt controls";
+        checked <=> ControlsDialog.ptz;
+    }
+
+    Label {
+        text: "For cameras that can turn. Uses the same user name and password as the stream.";
+        wrap: word-wrap;
+        font-size: 12px;
+        opacity: 0.7;
+    }
+
+    Row {
+        label: "ONVIF port";
+        label-width: 90px;
+        LineEdit {
+            width: 110px;
+            enabled: ControlsDialog.ptz;
+            text <=> ControlsDialog.onvif-port;
+            input-type: number;
+            placeholder-text: "Automatic";
+        }
+
+        Button {
+            text: "Test";
+            enabled: ControlsDialog.ptz && !ControlsDialog.testing;
+            clicked => {
+                ControlsDialog.test();
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    Label {
+        text: ControlsDialog.test-text != "" ? ControlsDialog.test-text : "Leave the port empty to let the app find it (it tries 2020, 80, 8000 and 8899).";
+        color: ControlsDialog.test-text != "" && ControlsDialog.test-ok ? #1fa866 : Palette.foreground;
+        wrap: word-wrap;
+        font-size: 12px;
+        opacity: ControlsDialog.test-text != "" ? 1 : 0.7;
+        min-height: 32px;
+        vertical-alignment: top;
+    }
+
+    Row {
+        label: "Speed";
+        label-width: 90px;
+        Slider {
+            minimum: 1;
+            maximum: 10;
+            step: 1;
+            enabled: ControlsDialog.ptz;
+            value <=> ControlsDialog.speed;
+            horizontal-stretch: 1;
+        }
+
+        Label {
+            text: round(ControlsDialog.speed) + " of 10";
+            width: 60px;
+            opacity: ControlsDialog.ptz ? 1 : 0.5;
+        }
+    }
+
+    CheckBox {
+        text: "Swap left and right";
+        enabled: ControlsDialog.ptz;
+        checked <=> ControlsDialog.swap-pan;
+    }
+
+    CheckBox {
+        text: "Swap up and down";
+        enabled: ControlsDialog.ptz;
+        checked <=> ControlsDialog.swap-tilt;
+    }
+
+    Label {
+        text: "The swaps are for cameras mounted upside down, where the arrows would otherwise go the wrong way.";
+        wrap: word-wrap;
+        font-size: 12px;
+        opacity: 0.7;
+    }
+
+    ErrorText {
+        text: ControlsDialog.error;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        Button {
+            text: "OK";
+            primary: true;
+            clicked => {
+                ControlsDialog.ok();
+            }
+        }
+
+        Button {
+            text: "Cancel";
+            clicked => {
+                ControlsDialog.cancel();
+            }
+        }
+    }
+}
+
 // ----- Settings -----
 
 export global SettingsDialog {
@@ -624,6 +800,11 @@ export global SettingsDialog {
     // on a camera.
     in-out property <int> motion-hold: 10;
     in-out property <int> motion-min: 3;
+    // Camera sound: where it plays (the first entry is the system's default), and how.
+    in property <[string]> outputs;
+    in-out property <int> output;
+    in-out property <bool> start-muted: true;
+    in-out property <bool> follow-motion: true;
     callback ok();
     callback cancel();
 }
@@ -680,10 +861,6 @@ export component SettingsSheet inherits Sheet {
         }
     }
 
-    Rectangle {
-        height: 4px;
-    }
-
     Label {
         text: "Motion mode";
         font-weight: 600;
@@ -714,6 +891,30 @@ export component SettingsSheet inherits Sheet {
             maximum: 600;
             value <=> SettingsDialog.motion-min;
         }
+    }
+
+    Label {
+        text: "Camera sound";
+        font-weight: 600;
+    }
+
+    Row {
+        label: "Play through";
+        label-width: 80px;
+        ComboBox {
+            model: SettingsDialog.outputs;
+            current-index <=> SettingsDialog.output;
+        }
+    }
+
+    CheckBox {
+        text: "Start muted";
+        checked <=> SettingsDialog.start-muted;
+    }
+
+    CheckBox {
+        text: "In the Motion view, sound follows the picture";
+        checked <=> SettingsDialog.follow-motion;
     }
 
     HorizontalLayout {

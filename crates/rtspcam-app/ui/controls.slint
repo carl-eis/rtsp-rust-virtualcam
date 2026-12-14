@@ -1,0 +1,772 @@
+// The controls on a camera's picture in the Single and Motion views, and in full screen: a bar
+// along the bottom (sound on the left, saved positions and full screen on the right) and a
+// round pad of arrows on the picture for a camera that can pan and tilt. They show while the
+// mouse moves over the picture and hide after 3 seconds.
+//
+// `CamControls` holds what the Rust side (src/ui/controls.rs) knows about the camera on show
+// and takes the commands; `ControlsLayer` draws it.
+
+import { Icon, Ui } from "theme.slint";
+
+export global CamControls {
+    // ----- sound -----
+    // The camera on show offers its sound (the volume control is shown).
+    in property <bool> sound;
+    in-out property <bool> muted: true;
+    // 0 to 100.
+    in-out property <float> volume: 70;
+    // 0: off, 1: connecting, 2: playing, 3: not playing (`sound-note` says why).
+    in property <int> sound-state;
+    // The format while playing ("G.711 A-law · 8 kHz · mono"), or why there is no sound.
+    in property <string> sound-note;
+    // How loud the sound is now, 0 to 1.
+    in property <float> level;
+
+    // ----- pan and tilt -----
+    // 0: none (no pad), 1: asking the camera, 2: ready, 3: ONVIF can't be reached.
+    in property <int> ptz-state;
+    // Why ONVIF can't be reached.
+    in property <string> ptz-note;
+    in property <bool> can-zoom;
+    // The names of the saved positions.
+    in property <[string]> presets;
+    // What the camera is doing ("Going to Front door"), or nothing.
+    in property <string> status;
+
+    callback toggle-mute();
+    // The volume moved; and the slider was let go (the volume is remembered).
+    callback volume-changed();
+    callback volume-set();
+    // Start moving: pan (1 right, -1 left), tilt (1 up, -1 down), zoom (1 in, -1 out).
+    callback move(int, int, int);
+    callback stop();
+    callback goto-preset(int);
+    callback save-preset();
+    callback retry();
+}
+
+// A square button on the bar.
+component BarButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> label: root.text;
+    // Drawn in the accent colour.
+    in property <bool> on;
+    out property <bool> has-hover: touch.has-hover;
+    callback clicked();
+
+    property <color> ink: root.on ? Ui.on-accent : #e6e8eb;
+
+    height: 40px;
+    width: root.text == "" ? 40px : content.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: focus.has-focus ? #ffb224 : root.on ? #ffb224 : #2c323b;
+    background: root.on ? (touch.has-hover ? #ffc24f : #ffb224) : (touch.has-hover ? #1c2027 : #15181d);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    content := HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 12px;
+        padding-right: root.text == "" ? 0px : 12px;
+        spacing: 8px;
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                size: root.text == "" ? 18px : 15px;
+                colorize: root.ink;
+            }
+        }
+
+        if root.text != "": Text {
+            text: root.text;
+            color: root.ink;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A round button that acts while it is held: the pad's arrows and the zoom buttons.
+component HoldButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    // Held by its key on the keyboard.
+    in property <bool> held;
+    in property <length> size: 46px;
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    callback press();
+    callback release();
+
+    property <bool> active: touch.pressed || root.held;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: root.active ? #ffb224 : touch.has-hover && root.enabled ? #ffffff26 : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        changed pressed => {
+            if (self.pressed) {
+                root.press();
+            } else {
+                root.release();
+            }
+        }
+    }
+
+    Icon {
+        source: root.icon;
+        size: root.size * 0.48;
+        colorize: root.active ? Ui.on-accent : #f3f4f6;
+    }
+}
+
+// The volume: a track with a knob. Drag or click anywhere on it.
+component VolumeSlider inherits Rectangle {
+    in-out property <float> value;
+    in property <bool> dim;
+    out property <bool> has-hover: touch.has-hover || touch.pressed;
+    callback changed();
+    callback released();
+
+    width: 130px;
+    height: 40px;
+    accessible-role: slider;
+    accessible-label: "Volume";
+    accessible-value: round(root.value);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 5;
+    accessible-action-increment => {
+        root.nudge(5);
+    }
+    accessible-action-decrement => {
+        root.nudge(-5);
+    }
+
+    function nudge(by: float) {
+        root.value = max(0, min(100, root.value + by));
+        root.changed();
+        root.released();
+    }
+    function follow() {
+        root.value = max(0, min(100, (touch.mouse-x - 7px) / (root.width - 14px) * 100));
+        root.changed();
+    }
+
+    Rectangle {
+        x: 7px;
+        width: parent.width - 14px;
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff33;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.value / 100;
+            border-radius: 2px;
+            background: root.dim ? #9aa3af : #ffb224;
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - 14px) * root.value / 100;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.dim ? #c7ccd3 : #ffb224;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.nudge(-5);
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.nudge(5);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        moved => {
+            if (self.pressed) {
+                root.follow();
+            }
+        }
+        changed pressed => {
+            if (self.pressed) {
+                root.follow();
+            } else {
+                root.released();
+            }
+        }
+    }
+}
+
+// Six bars that light up with the sound.
+component LevelMeter inherits HorizontalLayout {
+    in property <float> level;
+    spacing: 3px;
+    alignment: start;
+    for n in 6: VerticalLayout {
+        alignment: end;
+        padding-bottom: 11px;
+        Rectangle {
+            width: 4px;
+            height: 6px + n * 2.4px;
+            border-radius: 2px;
+            background: root.level > n / 6 ? #3dd68c : #39404a;
+        }
+    }
+}
+
+export component ControlsLayer inherits Rectangle {
+    // Full screen: the button leaves it, and the layer follows the full screen bar instead
+    // of watching the mouse itself (`shown`).
+    in property <bool> fullscreen;
+    in property <bool> shown;
+    // The mouse is on a control, a menu is open or the camera is being moved: stay.
+    out property <bool> busy: self.menu || self.dx != 0 || self.dy != 0 || self.dz != 0 || bar-touch.has-hover || mute.has-hover || slider.has-hover || positions.has-hover || fs-button.has-hover || left.has-hover || right.has-hover || up.has-hover || down.has-hover || zoom-in.has-hover || zoom-out.has-hover || retry.has-hover || menu-touch.has-hover;
+    callback toggle-fullscreen();
+
+    // Half-seconds since the mouse last moved over the picture.
+    property <int> idle: 6;
+    property <bool> on: (root.fullscreen ? root.shown : track.has-hover && root.idle < 6) || root.busy;
+    property <bool> menu;
+    // The direction the camera is being moved in, by the mouse or a key.
+    property <int> dx;
+    property <int> dy;
+    property <int> dz;
+    // The key that moves it, to ignore the repeats of a held key.
+    property <string> key;
+    property <bool> ready: CamControls.ptz-state == 2;
+    // The pad shrinks on a small picture.
+    property <length> pad-size: max(96px, min(152px, root.height - 60px - 36px));
+    property <length> arrow: root.pad-size * 0.3;
+    property <string> moving-text: root.dz > 0 ? "Zooming in" : root.dz < 0 ? "Zooming out" : root.dx < 0 ? "Moving left" : root.dx > 0 ? "Moving right" : root.dy > 0 ? "Moving up" : root.dy < 0 ? "Moving down" : "";
+    property <string> pill: root.moving-text != "" ? root.moving-text : CamControls.status;
+
+    function go(x: int, y: int, z: int) {
+        if (!root.ready) {
+            return;
+        }
+        root.menu = false;
+        root.dx = x;
+        root.dy = y;
+        root.dz = z;
+        CamControls.move(x, y, z);
+    }
+    function halt() {
+        if (root.dx != 0 || root.dy != 0 || root.dz != 0) {
+            root.dx = 0;
+            root.dy = 0;
+            root.dz = 0;
+            CamControls.stop();
+        }
+    }
+    function pick(index: int) {
+        root.menu = false;
+        if (root.ready && index < CamControls.presets.length) {
+            CamControls.goto-preset(index);
+        }
+    }
+    // A key went down over the picture. True if it was one of ours.
+    public function key-down(text: string) -> bool {
+        if (text == "m" || text == "M") {
+            if (CamControls.sound) {
+                CamControls.toggle-mute();
+            }
+            return CamControls.sound;
+        }
+        if (!root.ready) {
+            return false;
+        }
+        if (text == Key.LeftArrow || text == Key.RightArrow || text == Key.UpArrow || text == Key.DownArrow) {
+            if (root.key != text) {
+                root.key = text;
+                root.go(text == Key.LeftArrow ? -1 : text == Key.RightArrow ? 1 : 0, text == Key.UpArrow ? 1 : text == Key.DownArrow ? -1 : 0, 0);
+            }
+            return true;
+        }
+        if (text == "1" || text == "2" || text == "3" || text == "4" || text == "5" || text == "6" || text == "7" || text == "8" || text == "9") {
+            root.pick(text.to-float() - 1);
+            return true;
+        }
+        false
+    }
+    public function key-up(text: string) {
+        if (root.key != "" && root.key == text) {
+            root.key = "";
+            root.halt();
+        }
+    }
+
+    Timer {
+        interval: 500ms;
+        running: root.idle < 6;
+        triggered => {
+            root.idle += 1;
+        }
+    }
+
+    keys := FocusScope {
+        enabled: !root.fullscreen;
+        key-pressed(event) => {
+            root.idle = 0;
+            root.key-down(event.text) ? accept : reject
+        }
+        key-released(event) => {
+            root.key-up(event.text);
+            accept
+        }
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.key-up(root.key);
+            }
+        }
+    }
+
+    // The picture itself: moving over it shows the controls, a click takes the keyboard.
+    track := TouchArea {
+        enabled: !root.fullscreen;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.move || event.kind == PointerEventKind.down) {
+                root.idle = 0;
+            }
+        }
+        clicked => {
+            root.menu = false;
+            keys.focus();
+        }
+        double-clicked => {
+            root.toggle-fullscreen();
+        }
+    }
+
+    // What the camera is doing.
+    if root.on && root.pill != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 60px - 24px - self.height;
+        width: min(parent.width - 24px, pill-text.preferred-width + 24px);
+        height: 28px;
+        border-radius: 14px;
+        background: #000000cc;
+        pill-text := Text {
+            width: parent.width - 24px;
+            text: root.pill;
+            color: #ffcf70;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // The pad.
+    Rectangle {
+        visible: root.on && CamControls.ptz-state != 0;
+        x: parent.width - self.width - 20px;
+        y: parent.height - 60px - 28px - self.height;
+        width: root.pad-size;
+        height: root.pad-size;
+        border-radius: root.pad-size / 2;
+        background: #0b0d1059;
+        border-width: 1px;
+        border-color: #ffffff4d;
+        opacity: root.ready ? 1 : 0.45;
+        accessible-role: groupbox;
+        accessible-label: "Move the camera";
+
+        Rectangle {
+            width: root.pad-size * 0.17;
+            height: self.width;
+            border-radius: self.width / 2;
+            border-width: 2px;
+            border-color: #ffffff40;
+        }
+
+        left := HoldButton {
+            x: 4px;
+            size: root.arrow;
+            icon: @image-url("icons/chevron-left.svg");
+            label: "Pan left";
+            enabled: root.ready;
+            held: root.dx < 0;
+            press => {
+                root.go(-1, 0, 0);
+            }
+            release => {
+                root.halt();
+            }
+        }
+
+        right := HoldButton {
+            x: parent.width - self.width - 4px;
+            size: root.arrow;
+            icon: @image-url("icons/chevron-right.svg");
+            label: "Pan right";
+            enabled: root.ready;
+            held: root.dx > 0;
+            press => {
+                root.go(1, 0, 0);
+            }
+            release => {
+                root.halt();
+            }
+        }
+
+        up := HoldButton {
+            y: 4px;
+            size: root.arrow;
+            icon: @image-url("icons/chevron-up.svg");
+            label: "Tilt up";
+            enabled: root.ready;
+            held: root.dy > 0;
+            press => {
+                root.go(0, 1, 0);
+            }
+            release => {
+                root.halt();
+            }
+        }
+
+        down := HoldButton {
+            y: parent.height - self.height - 4px;
+            size: root.arrow;
+            icon: @image-url("icons/chevron-down.svg");
+            label: "Tilt down";
+            enabled: root.ready;
+            held: root.dy < 0;
+            press => {
+                root.go(0, -1, 0);
+            }
+            release => {
+                root.halt();
+            }
+        }
+    }
+
+    // Zoom, beside the pad, for a camera that has it.
+    Rectangle {
+        visible: root.on && root.ready && CamControls.can-zoom;
+        x: parent.width - 20px - root.pad-size - 12px - self.width;
+        y: parent.height - 60px - 28px - root.pad-size / 2 - self.height / 2;
+        width: 44px;
+        height: 92px;
+        border-radius: 22px;
+        background: #0b0d1059;
+        border-width: 1px;
+        border-color: #ffffff4d;
+        zoom-in := HoldButton {
+            y: 3px;
+            size: 38px;
+            icon: @image-url("icons/plus.svg");
+            label: "Zoom in";
+            held: root.dz > 0;
+            press => {
+                root.go(0, 0, 1);
+            }
+            release => {
+                root.halt();
+            }
+        }
+
+        zoom-out := HoldButton {
+            y: parent.height - self.height - 3px;
+            size: 38px;
+            icon: @image-url("icons/minus.svg");
+            label: "Zoom out";
+            held: root.dz < 0;
+            press => {
+                root.go(0, 0, -1);
+            }
+            release => {
+                root.halt();
+            }
+        }
+    }
+
+    // ONVIF can't be reached: why, and Retry.
+    Rectangle {
+        visible: root.on && CamControls.ptz-state == 3;
+        x: parent.width - self.width - 20px;
+        y: parent.height - 60px - 28px - root.pad-size - 12px - self.height;
+        width: min(parent.width - 40px, 300px);
+        height: why.preferred-height + 16px;
+        border-radius: 10px;
+        background: #000000cc;
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 12px;
+            spacing: 10px;
+            why := Text {
+                text: CamControls.ptz-note;
+                color: #e6e8eb;
+                font-size: 12px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                retry := BarButton {
+                    text: "Retry";
+                    icon: @image-url("icons/search.svg");
+                    clicked => {
+                        CamControls.retry();
+                    }
+                }
+            }
+        }
+    }
+
+    // The bar.
+    Rectangle {
+        y: parent.height - self.height;
+        height: 60px;
+        background: #0b0d10d9;
+        opacity: root.on ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: 150ms; }
+        // Clicks on the bar don't fall through to the picture.
+        bar-touch := TouchArea { }
+
+        Rectangle {
+            y: 0;
+            height: 1px;
+            background: #ffffff14;
+        }
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 10px;
+            mute := BarButton {
+                visible: CamControls.sound;
+                width: CamControls.sound ? 40px : 0px;
+                icon: CamControls.muted ? @image-url("icons/volume-off.svg") : @image-url("icons/volume.svg");
+                label: CamControls.muted ? "Turn sound on" : "Mute";
+                on: !CamControls.muted;
+                clicked => {
+                    CamControls.toggle-mute();
+                }
+            }
+
+            slider := VolumeSlider {
+                visible: CamControls.sound && root.width >= 420px;
+                width: self.visible ? 130px : 0px;
+                value <=> CamControls.volume;
+                dim: CamControls.muted;
+                changed => {
+                    CamControls.volume-changed();
+                }
+                released => {
+                    CamControls.volume-set();
+                }
+            }
+
+            if CamControls.sound && root.width >= 520px: Text {
+                width: 44px;
+                text: CamControls.muted ? "Muted" : round(CamControls.volume) + "%";
+                color: #c7ccd3;
+                font-family: Ui.mono;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            if CamControls.sound && CamControls.sound-state == 2 && root.width >= 520px: LevelMeter {
+                level: CamControls.level;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: !CamControls.sound || CamControls.muted ? "" : CamControls.sound-state == 1 ? "Connecting..." : CamControls.sound-note;
+                color: CamControls.sound-state == 3 ? #ffcf70 : #9aa3af;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            positions := BarButton {
+                visible: root.ready;
+                width: !root.ready ? 0px : root.width >= 420px ? 118px : 40px;
+                icon: @image-url("icons/bookmark.svg");
+                text: root.width >= 420px ? "Positions" : "";
+                label: "Saved positions";
+                on: root.menu;
+                clicked => {
+                    root.menu = !root.menu;
+                }
+            }
+
+            fs-button := BarButton {
+                icon: root.fullscreen ? @image-url("icons/fullscreen-exit.svg") : @image-url("icons/fullscreen.svg");
+                label: root.fullscreen ? "Leave full screen" : "Full screen";
+                clicked => {
+                    root.toggle-fullscreen();
+                }
+            }
+        }
+    }
+
+    // The saved positions, opening upward from their button.
+    Rectangle {
+        visible: root.on && root.menu && root.ready;
+        x: max(8px, parent.width - self.width - 64px);
+        y: max(8px, parent.height - 60px - 8px - self.height);
+        width: min(parent.width - 16px, 230px);
+        height: min(parent.height - 76px, list.preferred-height);
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #2c323b;
+        background: #15181d;
+        clip: true;
+        // Clicks between the rows don't fall through to the picture.
+        menu-touch := TouchArea { }
+
+        list := VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+            Text {
+                text: CamControls.presets.length == 0 ? "NO SAVED POSITIONS YET" : "SAVED POSITIONS";
+                color: #9aa3af;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.9px;
+                height: 28px;
+                vertical-alignment: center;
+                x: 10px;
+            }
+
+            for name[i] in CamControls.presets: Rectangle {
+                height: 36px;
+                border-radius: 7px;
+                background: row-touch.has-hover ? #262b33 : transparent;
+                accessible-role: button;
+                accessible-label: "Go to " + name;
+                accessible-action-default => {
+                    root.pick(i);
+                }
+                row-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.pick(i);
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Text {
+                        text: name;
+                        color: #e6e8eb;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    if i < 9: Text {
+                        text: i + 1;
+                        color: #8a93a0;
+                        font-family: Ui.mono;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 9px;
+                Rectangle {
+                    height: 1px;
+                    background: #262b33;
+                }
+            }
+
+            Rectangle {
+                height: 36px;
+                border-radius: 7px;
+                background: save-touch.has-hover ? #262b33 : transparent;
+                accessible-role: button;
+                accessible-label: "Save this position";
+                accessible-action-default => {
+                    root.menu = false;
+                    CamControls.save-preset();
+                }
+                save-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.menu = false;
+                        CamControls.save-preset();
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    spacing: 8px;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("icons/plus.svg");
+                            size: 14px;
+                            colorize: #ffb224;
+                        }
+                    }
+
+                    Text {
+                        text: "Save this position";
+                        color: #ffb224;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}

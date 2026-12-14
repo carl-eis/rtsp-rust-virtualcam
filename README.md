@@ -74,6 +74,23 @@ of checks that still need a person.
 - **Full screen:** the button on the picture (or in the grid's toolbar) fills the screen with
   the camera, the Motion view or the grid. Escape, F11 or a double click leaves; moving the
   mouse shows the name for a few seconds.
+- **Controls on the picture** (Single and Motion views, and full screen): move the mouse
+  over the picture and a bar appears along the bottom; it hides after 3 seconds.
+  - **Sound:** the speaker button turns the camera's sound on, with a volume slider and a
+    level meter. Sound starts muted and plays only for the camera on show (in the Motion
+    view it follows the picture). G.711 and uncompressed sound play; a camera set to AAC is
+    told apart and not played yet. The app opens a second connection to the camera for the
+    sound, only while it is on.
+  - **Pan and tilt:** a camera that can turn (ONVIF PTZ, for example a Tapo C210 on port
+    2020) gets a round pad of arrows on the picture: hold an arrow to move, let go to stop.
+    **Positions** lists the camera's saved positions and saves the current one. Cameras
+    with zoom get plus and minus beside the pad. The same user name and password as the
+    stream are used.
+  - **Keyboard** (click the picture first): the arrow keys move, **M** mutes, **1** to **9**
+    go to a saved position.
+  - **Sound and movement...** in the stream dialog turns either off for a camera, sets the
+    ONVIF port (empty: the app tries 2020, 80, 8000 and 8899), the speed, and swaps the
+    arrows for a camera mounted upside down. **Settings** has the output device.
 - **ONVIF discovery:** **Find** scans the network and reads each camera's streams.
 - **Picture options** (**Picture...** in the stream dialog): rotate, flip, crop, show the name or
   the time, and choose what apps see when the stream drops (a "no signal" picture or the last
@@ -326,6 +343,12 @@ tab keeps its own settings, and the bot token, in `discord.json` next to it):
   by hand is encrypted the next time the app saves.
 - Saves are atomic, and the previous version is kept as `config.json.bak`.
 - Edits made to the file while the app runs are picked up automatically.
+- `controls` (per stream, optional) is what the bar on the picture offers: `sound` and `ptz`
+  (both default `true`), `volume` (0 to 100), `onvif_port` (left out: found by the app, then
+  remembered), `speed` (1 to 10), `swap_pan` and `swap_tilt`. `settings.sound` has `output`
+  (empty: the system's default device), `start_muted` and `follow_motion` (both default
+  `true`). Like `motion`, these only concern the window: changing them never restarts a
+  stream.
 - `picture` is optional (all of its fields are too): `rotate` is `"0"`, `"90"`, `"180"` or `"270"`
   clockwise; `crop` is the percentage to cut from each side (`left`, `top`, `right`, `bottom`,
   at most 80 each); `show_name` and `show_time` draw text in the bottom-left corner;

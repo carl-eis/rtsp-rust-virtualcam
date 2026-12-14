@@ -1,5 +1,5 @@
 //! The Settings dialog: minimize to tray, start at login, log level, theme, hardware decoding,
-//! and the Motion view's timing.
+//! the Motion view's timing, and where and how the cameras' sound plays.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -66,6 +66,10 @@ pub(crate) fn open(app: &Rc<App>) {
     d.set_hardware_decoding(current.hardware_decoding);
     d.set_motion_hold(seconds(current.motion.hold_seconds));
     d.set_motion_min(seconds(current.motion.min_seconds));
+    d.set_start_muted(current.sound.start_muted);
+    d.set_follow_motion(current.sound.follow_motion);
+    show_outputs(app, &current.sound.output, Vec::new());
+    load_outputs(current.sound.output.clone());
     show_hardware(&ui.as_weak());
     d.set_open(true);
 }
@@ -103,6 +107,71 @@ fn show_hardware(ui: &slint::Weak<MainWindow>) {
     }
 }
 
+/// Fills the "Play through" list: the system's default, then `devices` (id and name). The
+/// saved device stays in the list, and chosen, while it isn't plugged in.
+fn show_outputs(app: &App, saved: &str, devices: Vec<(String, String)>) {
+    let Some(ui) = app.ui() else { return };
+    let d = ui.global::<SettingsDialog>();
+    let mut ids = vec![String::new()];
+    let mut names = vec![SharedString::from("System default")];
+    for (id, name) in devices {
+        ids.push(id);
+        names.push(name.into());
+    }
+    if !saved.is_empty() && !ids.iter().any(|id| id == saved) {
+        ids.push(saved.to_owned());
+        names.push("The saved device (not connected)".into());
+    }
+    let chosen = ids.iter().position(|id| id == saved).unwrap_or(0);
+    d.set_outputs(ModelRc::new(VecModel::from(names)));
+    d.set_output(chosen as i32);
+    *app.sound_outputs.borrow_mut() = ids;
+}
+
+/// Asks the OS for the output devices on a worker thread (it can be slow), then fills the
+/// list in if the dialog is still open and its choice untouched.
+#[cfg(feature = "sound")]
+fn load_outputs(saved: String) {
+    use rtspcam_audio::DeviceKind;
+
+    use super::app::with_app;
+    let spawned = std::thread::Builder::new()
+        .name("audio-devices".into())
+        .spawn(move || {
+            let devices: Vec<(String, String)> = match rtspcam_audio::devices() {
+                Ok(devices) => devices
+                    .into_iter()
+                    .filter(|d| d.kind == DeviceKind::Output)
+                    .map(|d| (d.id, d.name))
+                    .collect(),
+                Err(e) => {
+                    tracing::debug!(error = %e, "could not list the audio outputs");
+                    return;
+                }
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                with_app(|app| {
+                    let Some(ui) = app.ui() else { return };
+                    let d = ui.global::<SettingsDialog>();
+                    let untouched = app
+                        .sound_outputs
+                        .borrow()
+                        .get(usize::try_from(d.get_output()).unwrap_or(0))
+                        .is_some_and(|id| *id == saved);
+                    if d.get_open() && untouched {
+                        show_outputs(app, &saved, devices);
+                    }
+                });
+            });
+        });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "could not list the audio outputs");
+    }
+}
+
+#[cfg(not(feature = "sound"))]
+fn load_outputs(_saved: String) {}
+
 fn apply(app: &Rc<App>) {
     let Some(ui) = app.ui() else { return };
     let d = ui.global::<SettingsDialog>();
@@ -135,6 +204,16 @@ fn apply(app: &Rc<App>) {
         hold_seconds: read(d.get_motion_hold()),
         min_seconds: read(d.get_motion_min()),
     };
+
+    settings.sound.start_muted = d.get_start_muted();
+    settings.sound.follow_motion = d.get_follow_motion();
+    if let Some(id) = app
+        .sound_outputs
+        .borrow()
+        .get(usize::try_from(d.get_output()).unwrap_or(0))
+    {
+        settings.sound.output = id.clone();
+    }
 
     let autostart_failed = (settings.start_with_windows != current.start_with_windows)
         .then(|| app.autostart.set(settings.start_with_windows).err())

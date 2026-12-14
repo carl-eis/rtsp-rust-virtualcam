@@ -3,7 +3,8 @@
 
 use rtspcam_core::config::{BrandTemplate, Field, Problem, StreamConfig, parse_stream_url};
 use rtspcam_core::{
-    Config, FitMode, MotionWatch, OutputFormat, Picture, Protocol, Secret, Transport,
+    CameraControls, Config, FitMode, MotionWatch, OutputFormat, Picture, Protocol, Secret,
+    Transport,
 };
 
 /// Resolutions offered in the form, as combo box entries (same order as
@@ -55,6 +56,8 @@ pub struct StreamForm {
     /// Watched by the window's Motion view, and how sensitive (1 to 100).
     pub motion: bool,
     pub sensitivity: u8,
+    /// Sound and pan/tilt on the picture. Edited in its own dialog; the form only carries it.
+    pub controls: CameraControls,
 }
 
 /// A new stream for an address a camera reported over ONVIF. The name is made unique among
@@ -165,6 +168,7 @@ impl StreamForm {
             enabled: s.enabled,
             motion: s.motion.watch,
             sensitivity: s.motion.sensitivity,
+            controls: s.controls,
         }
     }
 
@@ -241,6 +245,12 @@ impl StreamForm {
         s.motion = MotionWatch {
             watch: self.motion,
             sensitivity: self.sensitivity.clamp(1, MotionWatch::MAX_SENSITIVITY),
+        };
+        s.controls = CameraControls {
+            volume: self.controls.volume.min(CameraControls::MAX_VOLUME),
+            speed: self.controls.speed.clamp(1, CameraControls::MAX_SPEED),
+            onvif_port: self.controls.onvif_port.filter(|p| *p > 0),
+            ..self.controls
         };
 
         let port_ok = match self.port.trim().parse::<u16>() {
@@ -324,6 +334,12 @@ mod tests {
         s.motion = MotionWatch {
             watch: true,
             sensitivity: 70,
+        };
+        s.controls = CameraControls {
+            onvif_port: Some(2020),
+            speed: 8,
+            swap_pan: true,
+            ..CameraControls::default()
         };
         let back = StreamForm::from_stream(&s).to_stream(&s, &[]).unwrap();
         assert_eq!(back, s);

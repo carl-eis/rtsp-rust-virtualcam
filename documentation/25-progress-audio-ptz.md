@@ -1,0 +1,110 @@
+# 25 — Progress: camera sound and pan/tilt
+
+Date: 2026-12-14. Continues [24](24-progress-motion-mode.md). Adds controls on the picture of
+the camera on show: its sound, and moving it over ONVIF. Built and run on Linux against a
+local test stream with sound and a fake ONVIF camera; §7 lists what still needs a person and
+a real camera.
+
+## 1. What Carl asked for
+
+| Question | Answer |
+|---|---|
+| Which cameras? | Tapo C210 first, but built on the standards (RTSP audio, ONVIF PTZ), so other brands work the same way. |
+| Where are the controls? | A bar along the bottom of the picture in the Single and Motion views (and full screen). The arrows are a round, see-through pad on the picture itself. |
+| Which login? | The stream's own user name and password (on a Tapo: the camera account made in its app). |
+| Out of scope | Talking back through the camera, Tapo-only functions (privacy mode, tracking), sound into a virtual microphone. |
+
+The design is on a canvas: <https://claude.ai/artifact/B6fbRRfB9LueDdVd3V4D8n>. One thing was
+built differently: the per-camera settings are in their own **Sound and movement...** dialog
+(opened from the stream dialog, like **Picture...**) instead of two more sections in the
+stream dialog, which is already as tall as the smallest window.
+
+## 2. Settings and config
+
+- **Per camera** (`StreamConfig::controls`, `CameraControls`, written only when not the
+  default): `sound` and `ptz` (both on), `volume` (70), `onvif_port` (none: found by the
+  app), `speed` (5 of 10), `swap_pan`, `swap_tilt`.
+- **App-wide** (`AppSettings::sound`, `SoundSettings`): `output` (empty: the system's default
+  device), `start_muted` (on), `follow_motion` (on).
+- **Window-only**, like `motion`: `StreamConfig::same_camera` ignores `controls`, so saving
+  the volume or the port ONVIF was found on never rebuilds a camera.
+
+## 3. Sound
+
+- **A session of its own** (`rtspcam_pipeline::audio`, `AudioSource`): an audio-only RTSP
+  session (DESCRIBE, SETUP of the first audio track that can be decoded, PLAY), separate
+  from the video's. The video path and the virtual cameras are untouched, and the camera is
+  only asked for sound while somebody listens. The price is a second connection to the
+  camera while the sound is on, and no lip sync (both are live, a fraction of a second
+  apart at most).
+- **Formats:** G.711 A-law and µ-law and uncompressed 16-bit (`AudioCodec`), decoded here.
+  AAC and the others need a decoder library; the bar says "The camera's sound format (AAC)
+  can't be played yet". A camera with no audio track says "This camera sends no sound".
+- **Playing** (`src/ui/sound.rs`, `Listener`): a thread per listener opens the output
+  (`rtspcam_audio::Playback`, which must stay on its thread), then decodes, applies the
+  volume (squared, so the slider feels even), measures the level for the meter and pushes
+  20 ms blocks through `Converter` into a `BlockQueue` that holds at most 300 ms, so what is
+  heard stays live. A dropped session connects again after 3 s.
+- **Which camera:** the one on show (`App::shown_camera`: Single or Motion view, the window
+  visible). Mute is one switch for every camera and starts as `start_muted` says. With
+  `follow_motion` off, the Motion view keeps the sound on the camera it was turned on for.
+  The grid, the Discord tab and a hidden window have no sound.
+- **Feature:** `rtspcam-app`'s new `sound` feature (default on) pulls in `rtspcam-audio`;
+  without it the listener only reports that the build has no sound.
+
+## 4. Pan and tilt
+
+- **`rtspcam_onvif::PtzCamera`** (`ptz.rs`): `find` tries the ports in turn (a quick TCP
+  connect first, so closed ports cost nothing), reads the camera's clock offset, the media
+  and PTZ service addresses (`GetCapabilities`, else `GetServices`) and takes the first
+  profile with a `PTZConfiguration`. Then `start_move` (`ContinuousMove`), `stop`,
+  `presets`, `goto_preset`, `save_preset` (`SetPreset`). Zoom is offered when the
+  configuration names a zoom space. No profile that can move is `OnvifError::NoPtz`.
+- **`Mover`** (`src/ui/ptz.rs`): one task per camera that has been on show. It looks for the
+  camera once, then carries out commands from the controls; a movement nobody stops ends
+  after 20 s. The port ONVIF was found on is saved to the camera's settings.
+- **What shows when:** ready: the pad, **Positions**, and zoom buttons if the camera has
+  zoom. No pan/tilt, or (port left to the app) no ONVIF at all: no pad, and nothing is
+  reported, since most cameras can't turn. A port that was typed in but doesn't answer, or
+  a rejected login: the pad greyed out, with the reason and **Retry**. A camera that wasn't
+  found is asked again when it comes back on show, at most once a minute.
+- **Saved positions** are the camera's own (ONVIF presets): the list is read from the
+  camera, and **Save this position** adds "Position N". Renaming and deleting stay in the
+  camera's own app.
+
+## 5. The window
+
+- `ui/controls.slint`: the `CamControls` global (state in, commands out) and
+  `ControlsLayer`, used by the Single view's picture, the Motion view's picture and
+  `FullscreenLayer`. It shows while the mouse moves over the picture and hides after 3 s
+  (in full screen it follows the name bar); it stays while the mouse is on a control, the
+  positions menu is open or the camera moves. The pad shrinks on a small picture.
+- Keys (click the picture first; in full screen they always work): arrows move while held,
+  **M** mutes, **1** to **9** go to a saved position.
+- The full screen button moved into the bar; a double click on the picture also enters full
+  screen. The address chip moved to the top left of the picture.
+- `src/ui/controls.rs` runs from the window's 150 ms timer: it starts and drops the
+  `Listener` and the `Mover`s and copies their state into `CamControls`.
+
+## 6. Checked
+
+- Unit tests: G.711 against the standard's values, track choice, the PTZ client against a
+  fake camera (move, stop, presets, login, address fixing, closed ports), config round
+  trips, speeds and swaps.
+- Run on Linux (Xvfb, software renderer, ALSA's null device) against mediamtx with an
+  ffmpeg stream carrying G.711 sound and a fake ONVIF camera: the pad sent `ContinuousMove`
+  and `Stop` on press and release (mouse and arrow keys), positions were listed, gone to and
+  saved, an unreachable port showed the reason with Retry, a camera without sound said so,
+  the sound played (format and level shown) and followed the volume, and the same worked in
+  the Motion view and full screen.
+
+## 7. Not verified (needs a person)
+
+- **A real Tapo C210:** that `ContinuousMove`/`Stop` move it as expected at the default
+  speed, whether it lists and saves presets over ONVIF (reports differ by firmware), and
+  that its sound is G.711 as shipped.
+- **Hearing it:** nobody has listened to the output; the test machine has no sound device.
+- **Windows and macOS:** the look of the bar and the pad, WASAPI and CoreAudio output, the
+  output device list in Settings.
+- **Two sessions on one camera:** that a camera serving video and the extra audio session
+  at once stays stable (Tapo cameras allow several RTSP clients).

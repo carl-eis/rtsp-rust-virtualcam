@@ -6,12 +6,13 @@ import {
     ButtonKind, CamState, Caption, Card, Chip, Dot, Icon, Mono, Segment, Segments, ToolButton, Ui,
 } from "theme.slint";
 import {
-    DiscoverDialog, DiscoverSheet, MessageDialog, MessageSheet, PictureDialog, PictureSheet,
+    ControlsDialog, ControlsSheet, DiscoverDialog, DiscoverSheet, MessageDialog, MessageSheet, PictureDialog, PictureSheet,
     SettingsDialog, SettingsSheet, StreamDialog, StreamSheet,
 } from "dialogs.slint";
 import { DiscordPage, DiscordTab } from "discord.slint";
+import { CamControls, ControlsLayer } from "controls.slint";
 
-export { DiscordTab, DiscoverDialog, MessageDialog, PictureDialog, SettingsDialog, StreamDialog }
+export { CamControls, ControlsDialog, DiscordTab, DiscoverDialog, MessageDialog, PictureDialog, SettingsDialog, StreamDialog }
 
 // The `theme` setting.
 export enum Theme { system, light, dark }
@@ -420,7 +421,7 @@ component FullscreenLayer inherits Rectangle {
 
     // Half-seconds since the mouse last moved; the bar and the pointer hide after 3 s.
     property <int> idle: 0;
-    property <bool> bar: self.idle < 6 || exit-button.has-hover;
+    property <bool> bar: self.idle < 6 || exit-button.has-hover || controls.busy;
 
     background: #000000;
 
@@ -434,7 +435,12 @@ component FullscreenLayer inherits Rectangle {
                 return accept;
             }
             root.idle = 0;
-            reject
+            // The arrows move the camera, M mutes, 1 to 9 go to a saved position.
+            root.view != 1 && controls.key-down(event.text) ? accept : reject
+        }
+        key-released(event) => {
+            controls.key-up(event.text);
+            accept
         }
     }
 
@@ -477,9 +483,20 @@ component FullscreenLayer inherits Rectangle {
 
     if root.motion-text != "": MotionBadge {
         x: 16px;
-        y: parent.height - self.height - 16px;
+        // Clear of the controls bar.
+        y: parent.height - self.height - 76px;
         active: root.motion-active;
         text: root.motion-text;
+    }
+
+    // Sound and pan/tilt for the camera on show (not over the grid).
+    controls := ControlsLayer {
+        visible: root.view != 1;
+        fullscreen: true;
+        shown: root.bar;
+        toggle-fullscreen => {
+            root.exit();
+        }
     }
 
     Rectangle {
@@ -606,7 +623,7 @@ export component MainWindow inherits Window {
     out property <length> motion-height: grid.motion-height;
 
     // A dialog is open: the window behind it doesn't take input.
-    out property <bool> modal: StreamDialog.open || DiscoverDialog.open || PictureDialog.open || SettingsDialog.open || MessageDialog.open;
+    out property <bool> modal: StreamDialog.open || ControlsDialog.open || DiscoverDialog.open || PictureDialog.open || SettingsDialog.open || MessageDialog.open;
 
     callback add-stream();
     callback find-cameras();
@@ -1312,7 +1329,7 @@ export component MainWindow inherits Window {
                             }
                             Rectangle {
                                 x: 12px;
-                                y: parent.height - self.height - 12px;
+                                y: 12px;
                                 width: min(parent.width - 24px, address.preferred-width + 16px);
                                 height: 24px;
                                 border-radius: 6px;
@@ -1327,10 +1344,8 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            FullscreenButton {
-                                x: parent.width - self.width - 10px;
-                                y: parent.height - self.height - 10px;
-                                clicked => {
+                            ControlsLayer {
+                                toggle-fullscreen => {
                                     root.set-fullscreen(true);
                                 }
                             }
@@ -1512,10 +1527,8 @@ export component MainWindow inherits Window {
                             active: root.motion-active;
                             text: root.motion-text;
                         }
-                        if root.motion-watched > 0: FullscreenButton {
-                            x: parent.width - self.width - 10px;
-                            y: parent.height - self.height - 10px;
-                            clicked => {
+                        if root.motion-watched > 0: ControlsLayer {
+                            toggle-fullscreen => {
                                 root.set-fullscreen(true);
                             }
                         }
@@ -1671,6 +1684,7 @@ export component MainWindow inherits Window {
     if SettingsDialog.open: SettingsSheet { }
     // The Picture dialog opens from the Add/Edit dialog, so it goes on top of it.
     if PictureDialog.open: PictureSheet { }
+    if ControlsDialog.open: ControlsSheet { }
     if MessageDialog.open: MessageSheet { }
 }
 

@@ -11,7 +11,7 @@ use crate::time::{unix_from_fields, unix_now};
 use crate::xml::Node;
 
 /// Per request. Cameras that take longer than this are not going to work well anyway.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
@@ -221,7 +221,7 @@ async fn media_service(session: &Session<'_>, device_url: &Url) -> Result<Url, O
 
 /// Cameras sometimes put `0.0.0.0`, `localhost` or an address from another network in the
 /// addresses they return. Use the host we reached the camera on instead of those.
-fn fix_host(address: &str, device_url: &Url) -> String {
+pub(crate) fn fix_host(address: &str, device_url: &Url) -> String {
     let Ok(mut url) = Url::parse(address) else {
         return address.to_owned();
     };
@@ -250,7 +250,7 @@ fn fix_host(address: &str, device_url: &Url) -> String {
 /// How far the camera's clock is from ours, from `GetSystemDateAndTime` (which needs no
 /// login). `Ok(None)` if the camera answers but doesn't say; an error only if it can't be
 /// reached.
-async fn clock_offset(device_url: &Url) -> Result<Option<i64>, OnvifError> {
+pub(crate) async fn clock_offset(device_url: &Url) -> Result<Option<i64>, OnvifError> {
     let request = envelope("<tds:GetSystemDateAndTime/>", None);
     let reply = match post(device_url, &request, REQUEST_TIMEOUT).await {
         Ok(reply) => reply,

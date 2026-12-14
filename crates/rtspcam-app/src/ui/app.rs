@@ -24,13 +24,17 @@ use slint::{
 };
 use uuid::Uuid;
 
+use super::controls::{self, Controls};
 use super::core::Core;
 use super::generated::{
     AppTray, CamState, CameraItem, MainWindow, Stat, Theme as UiTheme, TileItem,
 };
 use super::motion::{Switcher, last_motion_text};
 use super::preview::{Picture, PreviewFeed, Wanted};
-use super::{discover_dialog, files, message, picture_dialog, settings_dialog, stream_dialog};
+use super::{
+    controls_dialog, discover_dialog, files, message, picture_dialog, settings_dialog,
+    stream_dialog,
+};
 
 /// How the window starts.
 pub(crate) struct RunOptions {
@@ -60,7 +64,7 @@ const DEFAULT_PAGE_SIZE: i32 = 9;
 /// The views of the Cameras tab.
 const SINGLE: i32 = 0;
 const GRID: i32 = 1;
-const MOTION: i32 = 2;
+pub(crate) const MOTION: i32 = 2;
 
 /// What the window remembers between runs: the tab (0: Cameras, 1: Discord), the view
 /// ([`SINGLE`], [`GRID`] or [`MOTION`]) and the grid's page size.
@@ -103,6 +107,12 @@ pub(crate) struct App {
     pub(crate) stream_dialog: RefCell<Option<stream_dialog::State>>,
     pub(crate) discover_dialog: RefCell<Option<discover_dialog::State>>,
     pub(crate) picture_dialog: RefCell<Option<picture_dialog::State>>,
+    pub(crate) controls_dialog: RefCell<Option<controls_dialog::State>>,
+    /// The sound and the pan/tilt of the camera on show.
+    pub(crate) controls: Controls,
+    /// The ids of the output devices in the Settings dialog's list (the first, empty, is the
+    /// system's default).
+    pub(crate) sound_outputs: RefCell<Vec<String>>,
     /// Bumped by each "Test connection", so a late answer for an earlier test is ignored.
     pub(crate) test_generation: Arc<AtomicU64>,
     #[cfg(feature = "discord")]
@@ -150,6 +160,7 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     ui.set_per_page(layout.per_page);
     ui.set_version(format!("v{}", env!("CARGO_PKG_VERSION")).into());
 
+    let start_muted = config.settings.sound.start_muted;
     let app = Rc::new(App {
         ui: ui.as_weak(),
         core: Core::new(store, config, manager),
@@ -172,6 +183,9 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
         stream_dialog: RefCell::default(),
         discover_dialog: RefCell::default(),
         picture_dialog: RefCell::default(),
+        controls_dialog: RefCell::default(),
+        controls: Controls::new(start_muted),
+        sound_outputs: RefCell::default(),
         test_generation: Arc::default(),
         #[cfg(feature = "discord")]
         discord: discord.map(super::discord_tab::DiscordUi::new),
@@ -183,6 +197,8 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     stream_dialog::connect(&app);
     discover_dialog::connect(&app);
     picture_dialog::connect(&app);
+    controls_dialog::connect(&app);
+    controls::connect(&app);
     settings_dialog::connect(&app);
     #[cfg(feature = "discord")]
     {
@@ -233,6 +249,7 @@ pub(crate) fn run(options: RunOptions) -> anyhow::Result<()> {
     app.timers.borrow_mut().clear();
     app.tray.borrow_mut().take();
     app.preview.show(&[], |_| None);
+    app.controls.shutdown();
     let now = Layout {
         tab: ui.get_tab(),
         view: ui.get_view(),
@@ -444,6 +461,21 @@ impl App {
 
     // ----- the rail -----
 
+    /// The camera whose picture is on show by itself (the Single and Motion views, full
+    /// screen or not), while the window can be seen. The controls on the picture are its.
+    pub(crate) fn shown_camera(&self) -> Option<Uuid> {
+        let ui = self.ui()?;
+        let window = ui.window();
+        if !window.is_visible() || window.is_minimized() || ui.get_tab() != 0 {
+            return None;
+        }
+        match ui.get_view() {
+            GRID => None,
+            MOTION if ui.get_motion_watched() == 0 => None,
+            _ => self.selected_id(),
+        }
+    }
+
     fn selected_id(&self) -> Option<Uuid> {
         let row = usize::try_from(self.ui()?.get_selected()).ok()?;
         self.row_ids.borrow().get(row).copied()
@@ -582,6 +614,7 @@ impl App {
         self.sync_preview();
         self.update_preview_message();
         self.update_details();
+        controls::sync(self);
     }
 
     /// Fills the grid's open page, keeping the pictures of the cameras that stay on it.
@@ -902,6 +935,7 @@ impl App {
             ui.set_os_dark(dark);
         }
         self.tick_motion();
+        controls::sync(self);
         // The pictures are scaled to the size they are shown at, which follows the window.
         self.set_picture_size();
     }
